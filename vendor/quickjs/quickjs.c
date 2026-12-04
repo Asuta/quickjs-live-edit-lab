@@ -25,6 +25,7 @@
  * THE SOFTWARE.
  */
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <inttypes.h>
@@ -1606,6 +1607,53 @@ static size_t js_malloc_usable_size_unknown(const void *ptr)
     return 0;
 }
 
+#ifdef __wasi__
+/* emmalloc can enlarge a preceding LIVE region to align its next neighbour.
+   Its malloc_usable_size is therefore not a stable allocation receipt. Keep
+   the capacity observed at allocation/reallocation with the block itself. */
+typedef struct { _Alignas(max_align_t) size_t capacity; } JSWasiBlock;
+
+static size_t js_wasi_capacity(const void *ptr)
+{
+    return ptr ? (((const JSWasiBlock *)ptr) - 1)->capacity : 0;
+}
+#endif
+
+static size_t js_block_overhead(const JSRuntime *rt)
+{
+#ifdef __wasi__
+    if (rt->mf.js_malloc_usable_size == js_wasi_capacity)
+        /* Include our prefix and allow for a later neighbour's alignment. */
+        return MALLOC_OVERHEAD + sizeof(JSWasiBlock) + _Alignof(max_align_t) - 1;
+#endif
+    return MALLOC_OVERHEAD;
+}
+
+/* Include allocator rounding and metadata in a limited runtime's charge.
+   Subtract from the remaining allowance so wasm32 additions cannot wrap. */
+static bool js_alloc_fits(const JSRuntime *rt, size_t used, size_t bytes)
+{
+    size_t limit = rt->malloc_state.malloc_limit;
+    if (!limit) limit = SIZE_MAX;
+    size_t overhead = js_block_overhead(rt);
+    return used <= limit && overhead <= limit - used && bytes <= limit - used - overhead;
+}
+
+static void *js_account_block(JSRuntime *rt, void *ptr)
+{
+    if (!ptr)
+        return NULL;
+    JSMallocState *s = &rt->malloc_state;
+    size_t bytes = rt->mf.js_malloc_usable_size(ptr);
+    if (!js_alloc_fits(rt, s->malloc_size, bytes)) {
+        rt->mf.js_free(s->opaque, ptr);
+        return NULL;
+    }
+    s->malloc_count++;
+    s->malloc_size += bytes + js_block_overhead(rt);
+    return ptr;
+}
+
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 {
     void *ptr;
@@ -1619,17 +1667,10 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
             return NULL;
 
     s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+    if (unlikely(!js_alloc_fits(rt, s->malloc_size, count * size)))
         return NULL;
-
     ptr = rt->mf.js_calloc(s->opaque, count, size);
-    if (!ptr)
-        return NULL;
-
-    s->malloc_count++;
-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
-    return ptr;
+    return js_account_block(rt, ptr);
 }
 
 void *js_malloc_rt(JSRuntime *rt, size_t size)
@@ -1642,34 +1683,32 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
         return NULL;
 
     s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
+    if (unlikely(!js_alloc_fits(rt, s->malloc_size, size)))
         return NULL;
-
     ptr = rt->mf.js_malloc(s->opaque, size);
-    if (!ptr)
-        return NULL;
+    return js_account_block(rt, ptr);
+}
 
-    s->malloc_count++;
-    s->malloc_size += rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
-    return ptr;
+static size_t js_existing_charge(const JSRuntime *rt, size_t bytes)
+{
+    size_t overhead = js_block_overhead(rt);
+    size_t tracked = rt->malloc_state.malloc_size;
+    if (unlikely(bytes > tracked || overhead > tracked - bytes)) {
+        printf("QuickJS heap accounting underflow: payload %zu, overhead %zu, tracked %zu\n",
+               bytes, overhead, tracked);
+        abort();
+    }
+    return bytes + overhead;
 }
 
 void js_free_rt(JSRuntime *rt, void *ptr)
 {
-    JSMallocState *s;
-
     if (!ptr)
         return;
-
-    s = &rt->malloc_state;
-    size_t free_size = rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
-    if (unlikely(free_size > s->malloc_size)) {
-        printf("js_free_rt: malloc_size underflow: freeing %zu but only %zu tracked\n", free_size, s->malloc_size);
-        abort();
-    }
+    JSMallocState *s = &rt->malloc_state;
+    size_t charge = js_existing_charge(rt, rt->mf.js_malloc_usable_size(ptr));
     s->malloc_count--;
-    s->malloc_size -= free_size;
+    s->malloc_size -= charge;
     rt->mf.js_free(s->opaque, ptr);
 }
 
@@ -1689,9 +1728,23 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
     }
     old_size = rt->mf.js_malloc_usable_size(ptr);
     s = &rt->malloc_state;
-    /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
-    if (s->malloc_size + size - old_size > s->malloc_limit - 1)
+    size_t other = s->malloc_size - js_existing_charge(rt, old_size);
+    if (unlikely(!js_alloc_fits(rt, other, size)))
         return NULL;
+#if defined(__wasi__)
+    /* Charge both blocks while copying. A failed growth preserves the original
+       block; a shrink may keep its existing capacity when the budget is full. */
+    if (s->malloc_limit && rt->mf.js_malloc_usable_size == js_wasi_capacity) {
+        if (size == old_size)
+            return ptr;
+        void *next = js_malloc_rt(rt, size);
+        if (!next)
+            return size < old_size ? ptr : NULL;
+        memcpy(next, ptr, old_size < size ? old_size : size);
+        js_free_rt(rt, ptr);
+        return next;
+    }
+#endif
 
     ptr = rt->mf.js_realloc(s->opaque, ptr, size);
     if (!ptr)
@@ -1975,7 +2028,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     }
     /* Inline what js_malloc_rt does since we cannot use it here. */
     ms.malloc_count++;
-    ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + MALLOC_OVERHEAD;
+    ms.malloc_size += rt->mf.js_malloc_usable_size(rt) + js_block_overhead(rt);
     rt->malloc_state = ms;
     rt->malloc_gc_threshold = 256 * 1024;
 
@@ -2049,6 +2102,42 @@ int JS_AddRuntimeFinalizer(JSRuntime *rt, JSRuntimeFinalizer *finalizer,
     return 0;
 }
 
+#ifdef __wasi__
+/* Only the default allocator uses this prefix. A custom JSMallocFunctions
+   provider and host-side libc allocations keep their own pointer ABI. */
+static void *js_wasi_payload(JSWasiBlock *block)
+{
+    if (!block) return NULL;
+    block->capacity = js__malloc_usable_size(block) - sizeof(*block);
+    return block + 1;
+}
+
+static void *js_def_calloc(void *opaque, size_t count, size_t size)
+{
+    if (!count || !size || count > (SIZE_MAX - sizeof(JSWasiBlock)) / size)
+        return NULL;
+    return js_wasi_payload(calloc(1, sizeof(JSWasiBlock) + count * size));
+}
+
+static void *js_def_malloc(void *opaque, size_t size)
+{
+    if (!size || size > SIZE_MAX - sizeof(JSWasiBlock)) return NULL;
+    return js_wasi_payload(malloc(sizeof(JSWasiBlock) + size));
+}
+
+static void js_def_free(void *opaque, void *ptr)
+{
+    if (ptr) free((JSWasiBlock *)ptr - 1);
+}
+
+static void *js_def_realloc(void *opaque, void *ptr, size_t size)
+{
+    if (!size) { js_def_free(opaque, ptr); return NULL; }
+    if (size > SIZE_MAX - sizeof(JSWasiBlock)) return NULL;
+    JSWasiBlock *old = ptr ? (JSWasiBlock *)ptr - 1 : NULL;
+    return js_wasi_payload(realloc(old, sizeof(JSWasiBlock) + size));
+}
+#else
 static void *js_def_calloc(void *opaque, size_t count, size_t size)
 {
     return calloc(count, size);
@@ -2068,13 +2157,18 @@ static void *js_def_realloc(void *opaque, void *ptr, size_t size)
 {
     return realloc(ptr, size);
 }
+#endif
 
 static const JSMallocFunctions def_malloc_funcs = {
     js_def_calloc,
     js_def_malloc,
     js_def_free,
     js_def_realloc,
+#ifdef __wasi__
+    js_wasi_capacity
+#else
     js__malloc_usable_size
+#endif
 };
 
 JSRuntime *JS_NewRuntime(void)
@@ -7529,7 +7623,7 @@ void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt)
                 (double)s->malloc_size / s->malloc_count);
         fprintf(fp, "%-20s %8"PRId64" %8"PRId64"  (%d overhead, %0.1f average slack)\n",
                 "memory used", s->memory_used_count, s->memory_used_size,
-                MALLOC_OVERHEAD, ((double)(s->malloc_size - s->memory_used_size) /
+                rt ? (int)js_block_overhead(rt) : MALLOC_OVERHEAD, ((double)(s->malloc_size - s->memory_used_size) /
                                   s->memory_used_count));
     }
     if (s->atom_count) {
