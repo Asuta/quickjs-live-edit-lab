@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f3efdc">
+  <title>旗杆冲刺 · 丘陵 1–1</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="machine">
+    <header class="masthead">
+      <div><p class="eyebrow">SIDE-SCROLL ARCADE</p><h1>旗杆冲刺<span>.</span></h1><p class="subtitle">越过断崖、踩过栗怪，一路跑向山丘另一端的旗杆。</p></div>
+      <div class="badge"><i id="signal"></i><span id="network">连接热更新…</span></div>
+    </header>
+    <section class="cabinet" aria-label="旗杆冲刺游戏">
+      <div class="hud">
+        <div><span>关卡 / STAGE</span><b>丘陵 1–1</b></div>
+        <div><span>得分 / SCORE</span><b id="score">00000</b></div>
+        <div><span>金币 / COINS</span><b id="coins">00 / 22</b></div>
+        <div class="progress-slot"><span>旗杆进度 / GOAL</span><progress id="progress" value="0" max="100" aria-label="旗杆进度"></progress></div>
+      </div>
+      <div class="screen">
+        <canvas id="board" width="960" height="480" tabindex="0" aria-label="游戏画面：方向键移动，空格跳跃"></canvas>
+        <div class="overlay" id="overlay" hidden>
+          <div class="card">
+            <p id="kicker" class="eyebrow">WORLD 1–1</p>
+            <h2 id="overlay-title">出发去插旗</h2>
+            <p id="tip">左右移动，跳过断崖，跑到旗杆即可通关。</p>
+            <button class="primary" id="primary" type="button">开始游戏 <span>→</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="deck">
+        <div class="touch" aria-label="方向与跳跃按钮">
+          <button type="button" data-hold="left" aria-label="向左">◀</button>
+          <button type="button" data-hold="right" aria-label="向右">▶</button>
+          <button type="button" data-hold="jump" aria-label="跳跃">↟ 跳跃</button>
+        </div>
+        <p class="keys"><kbd>←</kbd> <kbd>→</kbd> / <kbd>A</kbd> <kbd>D</kbd> 移动 <span>·</span> <kbd>Space</kbd> 跳跃 <span>·</span> <kbd>J</kbd> 发射</p>
+        <div class="actions"><button id="pause" type="button" disabled>暂停</button><button id="reset" type="button" disabled>重开</button></div>
+      </div>
+    </section>
+    <footer><p id="notice" role="status">正在加载 QuickJS…</p><p><span id="edit-state"></span> <a id="edit-link" href="/editor" target="_blank" rel="noopener" hidden>现场编辑台 ↗</a></p><details><summary>热更新回执</summary><pre id="receipt">等待连接</pre></details></footer>
+  </main>
+  <script src="/engine.js"></script>
+  <script type="module" src="/player.mjs"></script>
+</body>
+</html>

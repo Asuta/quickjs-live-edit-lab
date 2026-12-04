@@ -1,0 +1,3 @@
+[
+  {"id":"fire-j","target":"board","event":"keydown","key":"j","action":"fire"}
+]

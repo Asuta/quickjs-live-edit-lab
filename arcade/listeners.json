@@ -1,0 +1,6 @@
+[
+  {"id":"reverse-i","target":"board","event":"keydown","key":"i","action":"key:i"},
+  {"id":"reverse-p","target":"board","event":"keydown","key":"p","action":"key:p"},
+  {"id":"fire-j","target":"board","event":"keydown","key":"j","action":"fire"},
+  {"id":"palette-n","target":"board","event":"keydown","key":"n","action":"key:n"}
+]
