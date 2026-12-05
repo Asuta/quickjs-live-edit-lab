@@ -2,8 +2,8 @@ import http from 'node:http';
 import {readFile,stat} from 'node:fs/promises';
 import {watch} from 'node:fs';
 import {fileURLToPath} from 'node:url';
-import {createHash} from 'node:crypto';
-import {readPublication} from './publication.mjs';
+import {readPublication,readSource,sourceHash as digest,sceneBundleHash} from './publication.mjs';
+import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note.mjs';
 
 // Explicit URL allowlist. Values resolve against the game directory, never the request URL.
 const browserGameAssets={
@@ -24,15 +24,19 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     nativeMigrationExport:'not-checked'};
   const migrationFile=new URL('migration.mjs',here);
   const [game,paint,keys]=['game.mjs','renderer.mjs','listeners.json'].map(p=>new URL(p,here));
-  const digest=s=>createHash('sha256').update(s).digest('hex').slice(0,16);
   const ast=source=>parse(source,{ecmaVersion:2022,sourceType:'module'});
   const inputFile=new URL('input.mjs',here),inputSnapshots=new Map();
   const inputEvent=offer=>`event: input\ndata: ${JSON.stringify(offer)}\n\n`;
   const sources=[inputFile,game,paint,keys,...(migration?[migrationFile]:[])];
+  const channels=['scene','input'];
+  const notes=channels.map(channel=>releaseNoteFile(here,channel));
+  const [takeSceneNote,takeInputNote]=await Promise.all(channels.map(channel=>createNoteConsumer(here,channel)));
+  const optional=new Set(notes),filesToScan=[...sources,...notes];
+  const readForPublication=file=>optional.has(file)?readReleaseNote(file):readSource(file,file===inputFile||file===migrationFile);
   let inputOffer,writeGeneration=0;
   function valueOf(result){if(result.status==='rejected')throw result.reason;return result.value;}
   // Called only after the entire batch is stable. Validation/installation has no await gap.
-  function refreshInput(input){
+  function refreshInput(input,note){
     let hash,error;
     try{
       const source=valueOf(input);hash=digest(source);
@@ -47,8 +51,9 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
         if(inputSnapshots.size>16)inputSnapshots.delete(inputSnapshots.keys().next().value);
       }
     }catch(e){error=e.message;hash??=digest(`input-error:${error}`);}
+    const summary=takeInputNote(note,hash);
     if(inputOffer?.hash===hash&&inputOffer.error===error)return;
-    inputOffer=error?{hash,error}:{hash};
+    inputOffer={hash,...(error?{error}:{}),...(summary?{summary}:{})};
     for(const res of subscribers)send(res,inputEvent(inputOffer));
   }
   const phases=new Set(['boot','boot-error','paint','direct','migrated','synced','retained','installed-error']);
@@ -87,14 +92,6 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     if(!draw||typeof schema!=='string'||!/^[-\w/@.]{1,80}$/.test(schema))throw Error('画法必须导出 draw 和字面量 frameSchema');
     return schema;
   }
-  async function bounded(file,strictUtf8=false){
-    const info=await stat(file);
-    if(strictUtf8&&!info.isFile())throw Error('输入模块必须是普通文件');
-    if(info.size>65536)throw Error('模块超出 64 KiB 限制');
-    const bytes=await readFile(file);
-    const s=strictUtf8?new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes):bytes.toString('utf8');
-    if(Buffer.byteLength(s)>65536||s.includes('\0'))throw Error('模块过大或含 NUL');return s;
-  }
   function send(res,chunk){
     if(res.destroyed||res.writableLength>512*1024){res.destroy();subscribers.delete(res);return;}
     res.write(chunk);
@@ -104,20 +101,24 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     if(reading){again=true;return;}
     reading=true;
     try{
-      let source='',paintSource='',listenerText='',migrationText='',error,stage='publish.read';
+      let source='',paintSource='',listenerText='',migrationText='',error,sceneNote,stage='publish.read';
       try{
-        const batch=await readPublication(here,sources,file=>bounded(file,file===inputFile||file===migrationFile),()=>writeGeneration);
+        const batch=await readPublication(here,filesToScan,readForPublication,()=>writeGeneration,optional);
         if(!batch)return;
-        refreshInput(batch[0]);
+        // Missing/malformed notes simply have no value. Dedupe still uses only code identity.
+        const [sceneResult,inputResult]=batch.slice(sources.length);
+        sceneNote=sceneResult.value;
+        refreshInput(batch[0],inputResult.value);
         [source,paintSource,listenerText]=batch.slice(1,4).map(valueOf);
         if(migration){stage='publish.migration';migrationText=valueOf(batch[4]);}
       }catch(e){error=e.message;}
       const hash=digest(source),paintHash=digest(paintSource),listenerHash=digest(listenerText);
       const migrationHash=migration?digest(migrationText):undefined;
       const parts=[hash,paintHash,listenerHash];if(migration)parts.push(migrationHash);if(error)parts.push(stage,error);
-      const bundle=digest(parts.join(':'));
+      const bundle=sceneBundleHash(parts);
+      const summary=takeSceneNote(sceneNote,error?undefined:bundle);
       if(latest?.bundle===bundle)return;
-      const header={protocol,seq:++seq,hash,paintHash,listenerHash,bundle,...(migration?{migrationProtocol:1,migrationHash}:{})};
+      const header={protocol,seq:++seq,hash,paintHash,listenerHash,bundle,...(summary?{summary}:{}),...(migration?{migrationProtocol:1,migrationHash}:{})};
       try{
         if(error)throw Error(error);
         stage='publish.game';const shape=shapeOf(source);
@@ -186,7 +187,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     if(!exported)capabilities.businessMigration='unavailable';
   }
   await checkDependencies?.(here);
-  const watched=new Set(sources.map(file=>file.pathname.split('/').pop()).concat('.scene-hold'));
+  const watched=new Set(filesToScan.map(file=>file.pathname.split('/').pop()).concat('.scene-hold'));
   const watcher=watch(fileURLToPath(here),(_,name)=>{
     if(!name||watched.has(String(name))){writeGeneration++;clearTimeout(debounce);debounce=setTimeout(()=>void refresh(),90);}
   });

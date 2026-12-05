@@ -1,8 +1,17 @@
+// Offer metadata (shared by both host channels); never stringify arbitrary values.
+export function releaseSummary(value) {
+  if(typeof value!=='string'||value.length>320||/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(value))return;
+  const text=value.trim();
+  if(text&&[...text].length<=160)return text;
+}
+
 // Stable loader. Each trusted, same-origin input policy gets a revocable set of DOM listeners.
 export function createInputHost(ui, report) {
   let active=null, ticket=0, closed=false, last=null;
-  function notify(kind, offered, detail) {
-    last={kind, offered, active:active?.hash??null, detail}; report(last);
+  function notify(kind, offered, detail, summary) {
+    last={kind, offered, active:active?.hash??null, detail};
+    if(kind==='applied'&&typeof summary==='string')last.summary=summary;
+    report(last);
   }
   async function update(offer) {
     if (closed) return;
@@ -28,7 +37,7 @@ export function createInputHost(ui, report) {
       const old=active;
       if (old) { ui.command('clear'); for (const b of ui.touchButtons) b.classList.remove('pressed'); }
       active=owner; old?.scope.abort();
-      notify(old?'applied':'boot',hash,old?'已切换，请重新按住原来的键':'输入已就绪');
+      notify(old?'applied':'boot',hash,old?'已切换，请重新按住原来的键':'输入已就绪',releaseSummary(offer.summary));
     } catch (err) {
       if (trial!==active) trial?.scope.abort();
       if (!closed&&turn===ticket) notify(active?'retained':'unavailable',hash,err.message);

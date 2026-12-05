@@ -6,8 +6,8 @@ import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {readPublication} from '../framework/runtime/publication.mjs';
-import {chromium} from 'playwright';
+import {readPublication,sourceHash} from '../framework/runtime/publication.mjs';
+import {chromium,expect} from 'playwright/test';
 
 const root=fileURLToPath(new URL('../',import.meta.url)),temp=await mkdtemp(path.join(tmpdir(),'qjs-framework-'));
 const safe=await realpath(temp),project=path.join(temp,'starter'),opts={env:{...process.env,ZIG:'intentionally-unavailable'},stdio:'inherit'};
@@ -22,12 +22,19 @@ async function start(){
     const fail=e=>{clearTimeout(timer);reject(e);};server.once('error',fail);server.once('exit',c=>fail(Error('server exit '+c+': '+log)));
     server.stderr.on('data',b=>log+=b);server.stdout.on('data',b=>{log+=b;const url=/GAME_URL=(http:\/\/127\.0\.0\.1:\d+\/)/.exec(log)?.[1];if(url){clearTimeout(timer);resolve(url);}});});
 }
-async function open(url){const p=await browser.newPage();await p.goto(url);await p.waitForFunction(()=>window.gameLab?.inspect().input?.active,null,{timeout:12000});return p;}
-async function publish(files){const hold=path.join(project,'.scene-hold');await writeFile(hold,'',{flag:'wx'});try{
+// Node polls only for asynchronous delivery. A frozen browser clock must never be asked to poll via rAF.
+const eventually=fn=>expect.poll(fn,{timeout:12000});
+async function open(url,controlled=false){
+  const p=await browser.newPage();
+  if(controlled){await p.clock.install({time:new Date('2030-01-01T00:00:00Z')});await p.clock.pauseAt(new Date('2030-01-02T00:00:00Z'));}
+  await p.goto(url);await eventually(()=>p.evaluate(()=>window.gameLab?.inspect().input?.active)).toBeTruthy();return p;
+}
+async function publish(files,notes={}){const hold=path.join(project,'.scene-hold');await writeFile(hold,'',{flag:'wx'});try{
   for(const [name,text] of Object.entries(files))await writeFile(path.join(project,name),text);
+  for(const [channel,text] of Object.entries(notes))run(['runtime/release-note.mjs',channel,text],project);
 }finally{assert.equal(await realpath(hold),path.join(safe,'starter','.scene-hold'));await rm(hold);}}
-async function change(p,files,kind,stage){const prior=(await inspect(p)).reports.at(-1).bundle;await publish(files);
-  await p.waitForFunction(prev=>window.gameLab.inspect().reports.at(-1).bundle!==prev,prior,{timeout:12000});
+async function change(p,files,kind,stage,notes){const prior=(await inspect(p)).reports.at(-1).bundle;await publish(files,notes);
+  await eventually(async()=>(await inspect(p)).reports.at(-1).bundle).not.toBe(prior);
   const s=await inspect(p),r=s.reports.at(-1);assert.equal(r.kind,kind,JSON.stringify(r));assert.equal(r.stage,stage,JSON.stringify(r));
   assert.equal(s.mounts,1);assert.ok(s.sameBody&&s.sameCallbacks);return s;
 }
@@ -63,11 +70,24 @@ try{
   run([process.env.npm_execpath,'ci','--no-audit','--no-fund'],project);
   assert.equal(JSON.parse(await read('package.json')).scripts.start,'node server.mjs');
   const url=await start();browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
-  const p=await open(url);assert.equal((await fetch(url+'edit/sessions')).status,404); // opt-in tools are off
-  await p.keyboard.down('ArrowRight');await p.waitForFunction(()=>window.gameLab.inspect().frame.player.x>106);await p.keyboard.up('ArrowRight');await p.keyboard.press('Escape');
+  const p=await open(url,true);assert.equal((await fetch(url+'edit/sessions')).status,404); // opt-in tools are off
+  const feed=p.locator('#release-feed'), entries=feed.locator('.release-note');
+  assert.equal(await feed.count(),1);assert.equal(await entries.count(),0);
+  await feed.evaluate(log=>{
+    window.addedReleaseNotes=[];
+    new MutationObserver(records=>{for(const r of records)for(const n of r.addedNodes)window.addedReleaseNotes.push(n.textContent);}).observe(log,{childList:true});
+  });
+  await p.keyboard.down('ArrowRight');await p.clock.runFor(200);assert.ok((await inspect(p)).frame.player.x>106);
+  await p.keyboard.up('ArrowRight');await p.keyboard.press('Escape');
   const old=await inspect(p);assert.equal(old.frame.phase,'paused');assert.ok(old.frame.steps>0);
   const initial=await read('game.mjs'),code=replace(replace(initial,'function speed(){return 3;}','function speed(){return 6;}'),"KeyD:'right'","KeyD:'right',KeyL:'right'");
-  const a=await change(p,{'game.mjs':code},'direct','applied');assert.deepEqual(a.frame.player,old.frame.player);assert.equal(a.frame.steps,old.frame.steps);
+  const sceneSummary='移动速度已提高，支持 <L> 键向右';
+  const a=await change(p,{'game.mjs':code},'direct','applied',{scene:sceneSummary});
+  assert.equal(await entries.first().textContent(),sceneSummary);assert.equal(await entries.locator('*').count(),0);
+  const bounds=await p.locator('#board').boundingBox(),note=await entries.first().boundingBox();
+  assert.ok(note.x>=bounds.x+bounds.width/2 && note.y>=bounds.y && note.y<bounds.y+40);
+  assert.equal(await entries.first().evaluate(el=>getComputedStyle(el).pointerEvents),'none');
+  assert.deepEqual(a.frame.player,old.frame.player);assert.equal(a.frame.steps,old.frame.steps);
   assert.equal(a.frame.round,old.frame.round);assert.equal(a.frame.score,old.frame.score);assert.equal(a.input.active,old.input.active);assert.equal(a.frame.speed,6);assert.ok(a.frame.captureKeys.includes('KeyL'));
   await p.keyboard.press('Escape');await p.keyboard.down('l');assert.ok((await inspect(p)).frame.pressedControls.includes('right'));await p.keyboard.up('l');await p.keyboard.press('Escape');
   const before=await inspect(p),upgrade=replace(code,'dataVersion:1,migrationFields:[]',"dataVersion:2,migrationFields:['checkpoint'],checkpoint:state.checkpoint??0");
@@ -79,11 +99,13 @@ try{
   assert.deepEqual(restored.frame,before.frame);assert.equal(restored.bundle,before.bundle);
   assert.equal(restored.edition,before.edition);assert.equal(restored.revision,before.revision);
   assert.match(await p.locator('#notice').textContent(),/已与当前局同步/);
+  const restoredOffer=await fetch(url+'scene').then(r=>r.json());
+  assert.equal(restoredOffer.bundle,before.bundle);assert.ok(!Object.hasOwn(restoredOffer,'summary'),'manual scene rollback replayed old label');
   const latest=restored.reports.at(-1);
-  await p.waitForFunction(async receipt=>{
-    const status=await fetch('/status').then(r=>r.json());
-    return status.reports.some(r=>r.session===receipt.session&&r.kind==='synced'&&r.receiptSequence===receipt.receiptSequence);
-  },latest);
+  await eventually(async()=>{
+    const status=await fetch(url+'status').then(r=>r.json());
+    return status.reports.some(r=>r.session===latest.session&&r.kind==='synced'&&r.receiptSequence===latest.receiptSequence);
+  }).toBe(true);
   // A late request from the preceding rejection must not overwrite the synchronized receipt.
   const recorded=await p.evaluate(async stale=>{
     const response=await fetch('/receipt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(stale)});
@@ -100,10 +122,35 @@ try{
   assert.deepEqual(interrupted.frame,before.frame);assert.equal(interrupted.bundle,before.bundle);
   const paint=await read('renderer.mjs'),invalidPaint=replace(paint,'const {x,y}=frame.player;',"if(frame.phase==='paused'&&frame.checkpoint>0)throw Error('projection rejected');const {x,y}=frame.player;");
   const rejected=await change(p,{'game.mjs':upgrade,'renderer.mjs':invalidPaint,'migration.mjs':policy},'retained','preflight.paint');assert.deepEqual(rejected.frame,before.frame);assert.equal(rejected.revision,before.revision);
-  const b=await change(p,{'renderer.mjs':paint},'migrated','applied');assert.equal(b.frame.checkpoint,before.frame.steps);assert.deepEqual(b.frame.player,before.frame.player);assert.equal(b.frame.score,before.frame.score);assert.equal(b.frame.round,before.frame.round);
+  assert.deepEqual(await p.evaluate(()=>window.addedReleaseNotes),[sceneSummary]); // refusals and sync stay silent
+  const b=await change(p,{'renderer.mjs':paint},'migrated','applied');assert.notEqual(await entries.first().textContent(),sceneSummary);
+  assert.equal(b.frame.checkpoint,before.frame.steps);assert.deepEqual(b.frame.player,before.frame.player);assert.equal(b.frame.score,before.frame.score);assert.equal(b.frame.round,before.frame.round);
   const noReplay=await change(p,{'migration.mjs':"export function migrate(scene,target){throw Error('unexpected rerun');}"},'direct','applied');assert.deepEqual(noReplay.frame,b.frame);assert.equal(noReplay.revision,b.revision);
-  const fresh=await open(url);assert.equal((await inspect(fresh)).frame.checkpoint,0);
-  console.log(`PASS standalone: stable multi-file publication, direct/applied, retained + revert/synced, stale receipt ignored, unproven projection and over-budget candidate retained, failed paint retained, migrated/applied; round=${b.frame.round}, mounts=${b.mounts}, identities preserved, fresh defaults`);
+  assert.equal(await entries.first().textContent(),'迁移策略已更新');
+  const inputSource=await read('input.mjs'),inputA=inputSource+'\n// release A\n';
+  const inputReleases=[[inputA,'输入适配器更新 A'],[inputSource+'\n// release B\n'],[inputA],[inputSource+'\n// release C\n','输入适配器更新 C']];
+  const added=()=>p.evaluate(()=>window.addedReleaseNotes),expected=await added();
+  for(const [source,summary] of inputReleases){
+    // Only advance presentation time explicitly; even four consecutive 1.5s server polls cannot age these rows.
+    await p.clock.runFor(250);
+    // Manual saves of B and then the exact old A leave A's original note file untouched.
+    await publish({'input.mjs':source},summary?{input:summary}:{});
+    await eventually(async()=>(await inspect(p)).input.active).toBe(sourceHash(source));
+    const state=await inspect(p);assert.equal(state.input.kind,'applied');assert.equal(state.input.summary,summary);
+    assert.deepEqual(state.frame,b.frame);assert.equal(state.mounts,1);assert.ok(state.sameBody&&state.sameCallbacks);
+    expected.push(summary??'输入已更新');
+    assert.deepEqual(await added(),expected); // observer records actual insertions, even when labels repeat
+    assert.deepEqual(await entries.allTextContents(),expected.slice(-3).reverse());
+  }
+  // B, restored A and C were born 250ms apart. Each expires at its own 3000ms deadline, with gameplay paused.
+  const remaining=expected.slice(-3).reverse();
+  await p.clock.runFor(2499);assert.deepEqual(await entries.allTextContents(),remaining);
+  for(const step of [1,250,250]){
+    await p.clock.runFor(step);remaining.pop();assert.deepEqual(await entries.allTextContents(),remaining);
+  }
+  assert.deepEqual((await inspect(p)).frame,b.frame);
+  const fresh=await open(url);assert.equal((await inspect(fresh)).frame.checkpoint,0);assert.equal(await fresh.locator('#release-feed .release-note').count(),0);
+  console.log(`PASS standalone: stable multi-file publication, direct/applied, retained + revert/synced without stale scene label, stale receipt ignored, unproven projection and over-budget candidate retained, failed paint retained, migrated/applied; round=${b.frame.round}, steps=${b.frame.steps}, mounts=${b.mounts}, identities preserved, input A→B→A manual rollback used default note, paused feed newest-first/limit 3/3000ms expiry, fresh defaults`);
 }finally{
   await browser?.close();if(server&&server.exitCode===null&&server.signalCode===null){const done=once(server,'exit');server.kill();await done;}
   if(await realpath(temp)===safe&&path.dirname(safe)===await realpath(tmpdir())&&path.basename(safe).startsWith('qjs-framework-'))await rm(safe,{recursive:true});

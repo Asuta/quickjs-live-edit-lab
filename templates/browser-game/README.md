@@ -26,6 +26,21 @@
 
 **视图和事务**：薄模板的 `startGame` 返回 `{tick,input,view,body,collisionBody}`，`view()` 包含 `frameSchema`、`phase`、`round`、`score`，其余由游戏与画法约定。多文件升级时，可在项目根创建空文件 `.scene-hold`，改完一起保存后移除。输入设备模块是独立版本，键位映射则属于场景版本。修改 HTML、CSS、页面宿主或引擎后需要刷新，不是同局热换。
 
+### 为本次热更新附一句说明（可选）
+
+在游戏根目录操作，先暂停发布，再编辑源码，最后按实际变更的通道写说明。例如 PowerShell：
+
+```powershell
+New-Item -ItemType File .scene-hold -ErrorAction Stop
+# 在编辑器中完成并保存本次源码改动。以下只运行实际改动的通道，并替换示例说明。
+node runtime/release-note.mjs scene "调高方块的移动速度"
+node runtime/release-note.mjs input "新增手柄输入"
+# 确认上面需要的命令均成功，再解除暂停：
+Remove-Item -LiteralPath .scene-hold
+```
+
+`scene` 对应整套玩法、画法、监听与迁移，`input` 仅对应设备适配器。改键位通常只写 `scene`。说明限 1–160 个字符、单行；CLI 打印对应版本哈希，两通道的说明不会覆盖彼此。每次 CLI 写入的说明只用于一次匹配的发布。手动回退到相同源码时会显示默认提示，即使中途重启过开发服务。若需要给回退写一句说明，可在解除暂停前重新运行 CLI。只改说明不会再发布，不能给已发出的更新补回执。仍以玩家页的实际应用/保留回执为准。
+
 候选玩法会先在单独的 QuickJS 实例中开局、试走和读帧。预检超出执行预算会给出 `retained`。把视图需要的局内数据（例如本局最高分）保存在 `startGame` 捕获的 `state` 中；如果 `view()` 或它调用的函数读取未纳入投影的可变全局值，框架会拒绝该次投影并保留当前局。
 
 ## 数据版本和失败保留
