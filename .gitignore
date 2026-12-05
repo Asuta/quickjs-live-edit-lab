@@ -11,3 +11,6 @@ node_modules/
 Thumbs.db
 .DS_Store
 /vendor/qjs.tgz
+
+# Local games generated from the browser-game template.
+/games/

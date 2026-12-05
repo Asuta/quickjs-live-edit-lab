@@ -4,12 +4,14 @@
 
 ## 创建你的项目
 
-需要 **Node.js 22+**。在克隆的仓库根目录运行：
+需要 **Node.js 22+**。建议把本地游戏统一放在仓库根目录的 `games/` 下，每个游戏一个子目录。父仓库的 Git 会忽略整个 `games/`，不会提交这些游戏；需要版本管理时，可在各游戏目录单独建仓库。
+
+在克隆的仓库根目录运行：
 
 ```sh
 npm ci
-npm run create:game -- ./my-game --title "我的小游戏"
-cd my-game
+npm run create:game -- ./games/my-game --title "我的小游戏"
+cd games/my-game
 npm ci
 npm start
 ```
