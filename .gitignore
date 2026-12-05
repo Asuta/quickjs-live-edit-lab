@@ -1,5 +1,4 @@
-# Local tools, dependencies and caches
-/node_modules/
+# Local dependencies and maintainer build caches. framework/dist is intentionally tracked.
 node_modules/
 /.tools/
 /build/
@@ -7,23 +6,8 @@ node_modules/
 .env.*
 !.env.example
 *.log
+*.zip
+.scene-hold
 Thumbs.db
 .DS_Store
-
-# Generated standalone demos and source archives
-/demo.html
-/closure-migration.html
-/live-studio.html
-/snake-array-acceptance.html
-/*.zip
 /vendor/qjs.tgz
-
-# Local publication controls and verification outputs
-.scene-hold
-/results.json
-/arcade/*results.json
-/arcade/verified.png
-/bindings/results.json
-/bindings/array/results.json
-/studio/results.json
-/studio/verified.png

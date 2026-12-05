@@ -1,44 +1,59 @@
-# QuickJS/WASM 热更新实验室
+# QuickJS 热更新游戏框架
 
-在独立的 QuickJS-ng/WASM 虚拟机里更新正在运行的游戏，保留原有回调和局内状态。仓库包含横版《旗杆冲刺》、果园贪吃蛇以及更小的引擎实验；不需要接入工作台。
+用 JavaScript 写浏览器小游戏，保存兼容的玩法代码，**正在运行的这一局继续**。仓库只包含框架、可选开发工具和一个能移动方块的起步模板。没有关卡、素材包或需要先启动的示例游戏。
 
-## 本地启动《旗杆冲刺》
+## 创建你的项目
 
-在仓库根目录运行（Node.js 22+，Zig 0.13.0 需在 PATH 中，也可通过 `ZIG` 指定可执行文件）：
+需要 **Node.js 22+**。在克隆的仓库根目录运行：
 
 ```sh
-npm ci --prefix arcade
-node build.mjs --arcade
-node platformer/server.mjs
+npm ci
+npm run create:game -- ./my-game --title "我的小游戏"
+cd my-game
+npm ci
+npm start
 ```
 
-然后打开 <http://127.0.0.1:4389/>。玩法、画法和监听配置可以分别热换；一次性场景编辑见[现场编辑协议](platformer/live-edit/README.md)。更多控制和端口设置见[横版游戏说明](platformer/README.md)，果园贪吃蛇见[果园实验说明](arcade/README.md)。这些开发服务只用于本地实验。
+打开终端给出的 `GAME_URL`。按 A/D 或左右键移动方块，把生成项目 `game.mjs` 的 `speed()` 从 `3` 改成 `6` 并保存。页面底部的回执会区分 **新版已应用** 和 **保留旧局**；不需要手动刷新。第一次安装 npm 依赖需要访问包仓库或已有 npm 缓存。
 
-## 最小浏览器实验
+生成器验证发行清单中的 SHA-256 和 WASM 导出，**不会下载引擎，也不会临时调用 Zig**。新目录自带运行时、锁定依赖和许可，可以移到仓库外单独开发。已有目标目录会被拒绝，不会覆盖。指定 `PORT` 可以并行启动不同项目（默认 `4391`，`0` 表示选择空闲端口）。
 
-在仓库根目录运行 `node build.mjs` 和 `node pack.mjs`，再双击生成的 `demo.html`。打开单文件不需要启动服务器、安装依赖或接入工作台。作者的四版 ES 模块在 `games/`；在此页面中由 WebAssembly 版 QuickJS 直接编译执行，没有给作者的函数注入 Proxy、分发表或热更新语句。页面 JavaScript 只负责宿主输入、计时、Canvas 和状态展示。
+## 从哪里改
 
-## 自己试
+| 生成项目的文件 | 用途 |
+| --- | --- |
+| `game.mjs` | `bindings()` 决定物理按键的含义，`input/tick/view` 更新和描述当前局；键位和玩法一次发布。 |
+| `renderer.mjs` | 把帧转换为 Canvas 绘图指令，可独立更换画法。 |
+| `input.mjs`、`listeners.json` | 设备事件适配器、额外画布监听。只接收/转发事实，普通改键无需改动这里。 |
+| `migration.mjs` | 明确支持的旧→新数据版本和允许写入的标量字段，新开局不重放迁移。 |
+| `main.mjs`、`index.html`、`style.css` | 项目自己的页面和开发工具接线；改变 DOM/宿主需要重新加载。 |
+| `runtime/` | 自包含框架快照。母仓库后续升级不会自动影响已生成项目。 |
 
-1. 开两个棋盘，同时按「两局走一步」四次：蛇头抵达第 5 格，得分 1，尚未撞墙。
-2. 按「补丁①：可穿边」，再走一步：两局穿到第 0 格，得分仍为 1。不要在已死亡的局上预期补丁会复活它。
-3. 再同时走五步，抵达下一次边界。按「补丁②：穿边消耗次数」。现存两局没有 `passes` 字段；此时创建的新局从 0 次开始。
-4. 按「仅给 A 局 1 次」「反例：新增私有闭包变量」「两局走一步」。反例应拒绝。A 局穿边并消耗这 1 次，B 局撞墙；两个棋盘都保留得分。再试一次对 A 的旧前置条件写入会被拒绝。
+完整输入约定、暂缓多文件发布和迁移示例见[模板说明](<templates/browser-game/README.md>)。
 
-也可以在棋盘已经走起来后，从 `games/01-wall.js` 另存一份本地源码，把 `state.score++` 改成 `state.score += 7`，在页面底部选中它。自动测试实际做了这个不在四个内置版本里的修改：旧局下一步吃果子得到 7 分，没有重建回调或画布。仅加载你信任的本地样例；这不是任意代码执行服务。
+## 框架结构
 
-## 实验设计与限制
+- [引擎](<framework/engine/>)：QuickJS/WASM 桥接、存活回调归属、原生预检/提交/放弃，以及受限的绑定迁移实现。
+- [发行物](<framework/dist/>)：与仓库源码配套的预编译 WASM、完整性清单及第三方许可。普通开发者不需要编译器。
+- [浏览器宿主与开发服务器](<framework/runtime/>)：本机 SSE 发布、输入适配器交接、迁移策略执行、候选帧投影、Canvas、监听及页面回执。
+- [可选开发适配器](<framework/adapters/>)：一次性现场编辑、计时器/待决任务/音频资源交接等。代码随项目分发，默认不暴露编辑控制入口；作者显式注册可操作对象、允许字段和设备能力。保留机制，不内置任何游戏实体。
+- [薄模板](<templates/browser-game/>)与[生成器](<tools/create-game.mjs>)：框架不导入模板或任何用户游戏。
 
-- `native/host.c` 第一次开局时保留 guest 的原 `tick` JSValue；每一步只调用那个原对象。它不通过名字再次读取新版 `tick`。`same_callback` 检查 QuickJS 对象身份，浏览器验收另检查原 canvas 和已注册的宿主回调身份。
-- `build.mjs` 从上游固定补丁提取 C 实现；保留其布局检查、活动栈检查、堆内查找及替换字节码算法。本实验把比较基准显式设为上一次成功版本的模块字节码，以支持连续两次替换；候选只编译，不重新执行模块顶层、开局或监听注册。
-- `grant` 是有局 ID、旧值前置条件的单局写入，只修改已暴露的 `state.passes`，不会创建或改写闭包里的隐藏变量。浏览器调用到不同虚拟机要过宿主桥接，不意味着能把 Chrome 自己创建的函数热换。
-- 输入是实验自带的同步、单导出、无 import / 顶层副作用的可信玩法模块。没有验证异步栈、任意第三方源码、不同顶层副作用、长期内存占用/性能，或与生产 JS 引擎完全一致；不是通用插件沙箱或生产热更新 API。
-- 棋盘是六格直线的最小玩法，并非完整的二维贪吃蛇。实际 WASM、页面计时器、DOM、两局状态和闭包是实物；验收使用 Playwright 可控时钟，避免靠 sleep 猜帧数。
+**边界**：默认路径支持可信本地、同步单工厂玩法的兼容热换及声明过的顶层标量迁移。它不会任意重放构造函数、重新执行 DOM、迁移任意 JS 堆或挂起的调用栈。一次性编辑、实验性的私有绑定和宿主资源迁移各有自己的入口与范围，不等于任何旧局都能升级。更新被拒绝时查回执 `stage` 和 `detail`，不要以重开代替热换。
 
-## 复跑与构建
+## 框架维护者
 
-生成单文件演示后，无需为打开页面再次编译 C。自动验收：Node 22+，`npm ci`，如没有对应浏览器运行 `npx playwright install chromium`，然后 `node verify.mjs`。结果写到 `results.json` 和 `build/verified.png`。
+```sh
+# 只在修改引擎时需要 Zig 0.13.0；可用 ZIG 指定其路径。
+npm run build:engine
+# 检查原生预检、私有绑定 CAS 与可选适配器的事务回执。
+npm run verify:native
+npm run verify:adapters
+# 从临时独立项目检查浏览器收到的同局升级回执。
+npx playwright install chromium
+npm run verify:upgrade
+```
 
-重编：项目内含固定版 QuickJS 源码与原补丁；使用 Zig 0.13.0 的 `zig cc -target wasm32-wasi`。让 `zig` 在 PATH 或设置 `ZIG` 为可执行文件，再运行 `node build.mjs`、`node pack.mjs`、`node verify.mjs`。Windows 本次通过项目私有目录安装 `npm install --prefix .tools/npm --ignore-scripts --save-exact @ryoppippi/zig-win32-x64@0.13.0`，脚本也能自动识别此路径。不需要改 Node 或浏览器的引擎。
+也可用 `CHROMIUM_PATH` 指定本机 Chromium。发布验收会安装临时项目自己的锁定依赖，验证同局改键与改速度、拒绝保留、合法迁移、新开局不重放；不依赖旧游戏、私有 `node_modules` 或编译缓存。日常改游戏只看热更回执，手感由开发者试玩。
 
-上游：[QuickJS-ng v0.15.1](https://github.com/quickjs-ng/quickjs/tree/v0.15.1)、[Deno v8x QuickJS LiveEdit 补丁](https://github.com/denoland/v8x/commit/3a8c46267dc59aef3b5e6c0c9fb37a227b5c0270)。`vendor/upstream.patch` 是固定提交原件；不是直接使用现成 quickjs-emscripten npm 包。原始 QuickJS 发布归档 SHA256 为 `c4e813951b7c46845096a948e978c620b11ab4cf5fd622ca09c727ec31f42623`。源码包不含本机编译器、node_modules 或原生预检 DLL。
+引擎使用 [QuickJS-ng](https://github.com/quickjs-ng/quickjs) 和固定的 [上游 live-edit 补丁](https://github.com/denoland/v8x/commit/3a8c46267dc59aef3b5e6c0c9fb37a227b5c0270)。依赖源码保存在 [vendor](<vendor/>)，不依赖外部游戏代码。

@@ -1,0 +1,10 @@
+// Main ABI: pinned callbacks, versioned modules, transactions, isolated renderer and shadow projection.
+#include "native/runtime.inc"
+#include "native/numeric.inc"
+#include "native/held.inc"
+#include "native/lexical.inc"
+#include "native/transaction.inc"
+#include "native/painter.inc"
+#include "native/shadow-budget.inc"
+#include "native/shadow-proof.inc"
+#include "native/shadow-view.inc"

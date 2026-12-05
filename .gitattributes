@@ -2,3 +2,4 @@
 
 # The build script verifies the SHA-256 of this patch byte for byte.
 /vendor/upstream.patch -text
+*.wasm binary

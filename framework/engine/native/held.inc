@@ -1,0 +1,28 @@
+// All lane calls use pinned tick/view/input function objects, never rebound browser callbacks.
+static char labels[16][48]; static JSValue held_view[16],held_input[16];static int revision=1;
+static char frame_json[65536];
+static int open_held(const char *label){
+    if(!cx||strlen(label)>=sizeof labels[0])return -1;int i=open_game(label);if(i<0)return i;
+    held_view[i]=JS_GetPropertyStr(cx,lanes[i].game,"view");
+    if(JS_VALUE_GET_TAG(lanes[i].original_tick)!=JS_TAG_OBJECT||JS_VALUE_GET_OBJ(lanes[i].original_tick)->class_id!=JS_CLASS_BYTECODE_FUNCTION||JS_VALUE_GET_TAG(held_view[i])!=JS_TAG_OBJECT||JS_VALUE_GET_OBJ(held_view[i])->class_id!=JS_CLASS_BYTECODE_FUNCTION){
+        JS_FreeValue(cx,held_view[i]);JS_FreeValue(cx,lanes[i].original_tick);JS_FreeValue(cx,lanes[i].game);count--;snprintf(output,sizeof output,"expected ordinary tick and view functions");return -1;
+    }
+    held_input[i]=JS_GetPropertyStr(cx,lanes[i].game,"input");
+    if(!JS_IsUndefined(held_input[i]) && (JS_VALUE_GET_TAG(held_input[i])!=JS_TAG_OBJECT||JS_VALUE_GET_OBJ(held_input[i])->class_id!=JS_CLASS_BYTECODE_FUNCTION)){
+        JS_FreeValue(cx,held_input[i]);JS_FreeValue(cx,held_view[i]);JS_FreeValue(cx,lanes[i].original_tick);JS_FreeValue(cx,lanes[i].game);count--;snprintf(output,sizeof output,"expected an ordinary input callback");return -1;
+    }
+    snprintf(labels[i],sizeof labels[i],"%s",label);return i;
+}
+int held_key(int i,const char *key){if(i<0||i>=count||JS_IsUndefined(held_input[i]))return -1;JSValue arg=JS_NewString(cx,key);JSValue r=JS_Call(cx,held_input[i],JS_UNDEFINED,1,&arg);JS_FreeValue(cx,arg);if(JS_IsException(r)){capture_error();return -2;}JS_FreeValue(cx,r);return 0;}
+const char *held_snapshot(int i){if(i<0||i>=count)return "null";JSValue r=JS_Call(cx,held_view[i],JS_UNDEFINED,0,NULL);if(JS_IsException(r)){capture_error();return "null";}JSValue j=JS_JSONStringify(cx,r,JS_UNDEFINED,JS_UNDEFINED);size_t n=0;const char *s=JS_ToCStringLen(cx,&n,j);int ok=s&&n<sizeof frame_json;if(ok){memcpy(frame_json,s,n);frame_json[n]=0;}else snprintf(output,sizeof output,"view cannot be encoded within the frame limit");JS_FreeCString(cx,s);JS_FreeValue(cx,j);JS_FreeValue(cx,r);return ok?frame_json:"null";}
+int identities(int i){if(i<0||i>=count)return 0;JSValue v=JS_GetPropertyStr(cx,lanes[i].game,"view"),k=JS_GetPropertyStr(cx,lanes[i].game,"input");int same=JS_IsStrictEqual(cx,v,held_view[i])&&JS_IsStrictEqual(cx,k,held_input[i]);JS_FreeValue(cx,k);JS_FreeValue(cx,v);return same&&same_callback(i);}
+int mount_count(void){JSValue g=JS_GetGlobalObject(cx),v=JS_GetPropertyStr(cx,g,"starts");int32_t n=-1;JS_ToInt32(cx,&n,v);JS_FreeValue(cx,v);JS_FreeValue(cx,g);return n;}
+int binding_revision(void){return revision;}
+void binding_gc(void){if(rt)JS_RunGC(rt);}
+void binding_close(void){
+    if(!cx)return;
+    for(int i=0;i<count;i++){JS_FreeValue(cx,held_input[i]);JS_FreeValue(cx,held_view[i]);JS_FreeValue(cx,lanes[i].original_tick);JS_FreeValue(cx,lanes[i].game);}
+    JS_FreeValue(cx,factory);JS_FreeValue(cx,baseline);JS_FreeContext(cx);JS_RunGC(rt);JS_FreeRuntime(rt);
+    count=0;rt=NULL;cx=NULL;factory=JS_UNDEFINED;baseline=JS_UNDEFINED;revision=1;
+}
+const char *binding_error(void){return output;}

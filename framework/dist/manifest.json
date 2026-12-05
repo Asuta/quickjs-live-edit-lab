@@ -1,0 +1,35 @@
+{
+  "abi": 1,
+  "sha256": "a309ababd6937d44ec897514a8ad7c3edc7a9149eca71fab3718d7849b0be8ac",
+  "version": "1.0.1",
+  "artifacts": {
+    "engine.wasm": {
+      "sha256": "a309ababd6937d44ec897514a8ad7c3edc7a9149eca71fab3718d7849b0be8ac",
+      "bytes": 1108929
+    },
+    "private-binding.wasm": {
+      "sha256": "87ddd3d2c1cacd3895949d9230631c81cff50e8bb3dffabbf8db67c7afe732c5",
+      "bytes": 1053279
+    }
+  },
+  "toolchain": {
+    "zig": "0.13.0",
+    "target": "wasm32-wasi",
+    "mode": "reactor"
+  },
+  "provenance": {
+    "quickjs": {
+      "tag": "v0.15.1",
+      "source": "https://github.com/quickjs-ng/quickjs/tree/v0.15.1",
+      "license": "MIT",
+      "notice": "QuickJS-LICENSE"
+    },
+    "liveEdit": {
+      "commit": "3a8c46267dc59aef3b5e6c0c9fb37a227b5c0270",
+      "patchSha256": "afe095ddd8da4e4f0934f8a22bd983a7c40768ada797ccfbc7c87ca14e840698",
+      "source": "https://github.com/denoland/v8x/blob/3a8c46267dc59aef3b5e6c0c9fb37a227b5c0270/patches/quickjs-85-module-live-edit.patch"
+    },
+    "framework": "Locally extracted HotReload native host, held callbacks, module transactions, private-binding and renderer adapters.",
+    "notices": "THIRD-PARTY.md"
+  }
+}

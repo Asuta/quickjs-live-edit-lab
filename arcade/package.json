@@ -1,1 +1,0 @@
-{"name":"orchard-snake-live","private":true,"type":"module","scripts":{"start":"node server.mjs","test":"node verify.mjs"},"dependencies":{"acorn":"8.15.0"}}

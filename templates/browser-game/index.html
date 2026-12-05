@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>__GAME_TITLE__</title><link rel="stylesheet" href="/style.css"></head>
+<body><main>
+  <header><div><small>QUICKJS GAME STARTER</small><h1>__GAME_TITLE__</h1></div><span id="network" role="status">连接中…</span></header>
+  <section class="stage" aria-label="开发画布">
+    <div class="hud"><span>状态 <b id="phase">待开始</b></span><span>分数 <b id="score">0</b></span></div>
+    <canvas id="board" width="640" height="360" tabindex="0" aria-label="用左右方向键或 A、D 移动方块"></canvas>
+    <div class="bar"><button id="primary">开始 / 继续</button><button id="pause">暂停 / 继续</button><button id="reset">重开</button></div>
+    <p class="hint">← → 或 A / D 移动 · Esc 暂停 · 修改 game.mjs 的 speed() 后保存，当前局采用新速度。</p>
+    <div class="touch"><button data-hold="left" aria-label="向左移动">◀ 左</button><button data-hold="right" aria-label="向右移动">右 ▶</button></div>
+  </section>
+  <footer><p id="notice" role="status">正在加载…</p><p id="input-state" role="status">等待输入模块…</p><details><summary>热更新回执</summary><pre id="receipt"></pre></details></footer>
+</main><script src="/engine.js"></script><script type="module" src="/main.mjs"></script></body></html>
