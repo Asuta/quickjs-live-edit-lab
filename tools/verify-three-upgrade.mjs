@@ -1,6 +1,7 @@
 // Release gate: isolated, npm-ci-installed generated projects; never attaches to a player's browser.
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {existsSync} from 'node:fs';
 import {mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
@@ -14,6 +15,7 @@ const root=fileURLToPath(new URL('../',import.meta.url));
 const temp=await realpath(await mkdtemp(path.join(tmpdir(),'qjs-three-gate-')));
 const env={...process.env,ZIG:'intentionally-unavailable'};
 const inspect=p=>p.evaluate(()=>window.gameLab.inspect());
+const hash=source=>createHash('sha256').update(source).digest('hex').slice(0,16);
 const servers=[];
 let browser;
 
@@ -30,6 +32,8 @@ async function generate(name,options,hasThree){
   assert.equal(Object.hasOwn(pkg.dependencies??{},'three'),hasThree);
   assert.equal(Object.hasOwn(lock.packages,'node_modules/three'),hasThree);
   assert.equal(existsSync(path.join(dir,'node_modules','three')),hasThree);
+  assert.equal(existsSync(path.join(dir,'render-scene.mjs')),hasThree);
+  assert.equal(existsSync(path.join(dir,'runtime','three-surface.mjs')),false,'do not distribute the old command renderer');
   if(hasThree)assert.equal(pkg.dependencies.three,lock.packages['node_modules/three'].version,'pin the standalone Three dependency');
   assert.equal(pkg.scripts.start,'node server.mjs');
   const server=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...env,PORT:'0'},stdio:['ignore','pipe','pipe']});
@@ -47,8 +51,8 @@ async function open({url},mode,dimension){
   page.setDefaultTimeout(30000);
   const requests=[];page.on('request',r=>requests.push(new URL(r.url()).pathname));
   page.on('pageerror',error=>console.error(`${dimension}/${mode} browser error:`,error.message));
-  // Never mock a successful device/context. Only remove capabilities, recording which real
-  // context the adapter acquired on the final visible canvas (it may replace the boot canvas).
+  // Only remove capabilities. Native Three renders into a private GPU canvas before
+  // presenting to #board, so observe acquired GPU contexts independently of that DOM target.
   await page.addInitScript(mode=>{
     if(mode==='webgl2'||mode==='none')Object.defineProperty(navigator,'gpu',{value:undefined});
     window.gateContexts=[];
@@ -71,108 +75,150 @@ async function open({url},mode,dimension){
     assert.ok(!requests.some(p=>p==='/host-events'||/^\/input\/[\da-f]+\.mjs$/.test(p)),'failed boot must not subscribe to scene/input');
     await page.waitForFunction(async session=>(await fetch('/status').then(r=>r.json())).reports.some(r=>r.session===session&&r.kind==='boot-error'&&r.stage==='boot.graphics'&&r.mounts===0),receipt.session);
   }else{
-    assert.equal(receipt.kind,'boot',JSON.stringify(receipt));
-    const s=await inspect(page);assert.equal(s.surface.backend,mode);assert.equal(s.surface.dimension,dimension);
-    const acquired=await page.evaluate(()=>window.gateContexts.filter(c=>c.canvas===document.querySelector('#board')).map(c=>c.kind));
-    assert.ok(acquired.includes(mode==='canvas2d'?'2d':mode),`actual #board contexts: ${acquired}`);
+    assert.notEqual(receipt.kind,'boot-error',JSON.stringify(receipt));
+    const s=await inspect(page);assert.equal(s.latestReports.game.kind,'boot',JSON.stringify(receipt));
+    assert.equal(s.surface.backend,mode);assert.equal(s.surface.dimension,dimension);
+    const acquired=await page.evaluate(mode=>window.gateContexts.filter(c=>mode!=='canvas2d'||c.canvas===document.querySelector('#board')).map(c=>c.kind),mode);
+    assert.ok(acquired.includes(mode==='canvas2d'?'2d':mode),`actual contexts: ${acquired}`);
     if(mode==='canvas2d')assert.ok(!requests.some(p=>/three/i.test(p)),`unexpected Three request: ${requests}`);
+    else assert.ok(requests.includes(`/render/${s.render.hash}.mjs`),'boot must load the native starter module');
   }
   return page;
 }
-async function pausePopulated(p){
-  const start=await inspect(p);
-  await p.keyboard.down('ArrowRight');
-  await p.waitForFunction(x=>window.gameLab.inspect().frame.player.x>x+3,start.frame.player.x);
-  await p.keyboard.up('ArrowRight');await p.keyboard.press('Escape');
-  const paused=await inspect(p);assert.equal(paused.frame.phase,'paused');assert.ok(paused.frame.steps>0);
-  assert.ok(paused.frame.player.x>start.frame.player.x);assert.equal(paused.frame.round,start.frame.round);
-  return paused;
+async function moveAndPause(p,targetX){
+  const start=await inspect(p),right=targetX>start.frame.player.x;
+  const key=right?'ArrowRight':'ArrowLeft';
+  if(start.frame.phase==='paused')await p.keyboard.press('Escape');
+  await p.keyboard.down(key);
+  try{
+    await p.waitForFunction(({right,targetX})=>{
+      const {x}=window.gameLab.inspect().frame.player;
+      return right?x>=targetX:x<=targetX;
+    },{right,targetX});
+  }finally{await p.keyboard.up(key);}
+  await p.keyboard.press('Escape');
+  const paused=await inspect(p);assert.equal(paused.frame.phase,'paused');assert.ok(paused.frame.steps>start.frame.steps);
+  assert.equal(paused.frame.round,start.frame.round);return paused;
 }
-function mesh(id,model,color,x,z=0){return ['mesh',id,model,color,[x,0,z],[0,0,0],[1,1,1]];}
-function paint(frameSchema,commands){return `export const frameSchema=${JSON.stringify(frameSchema)};\nexport function draw(frame,surface){return ${JSON.stringify(commands)};}\n`;}
-const camera=span=>['camera',[0,0,8],[0,0,0],span];
+// Delegate to the exact module the player booted. Test its returned camera, not a
+// replacement fixture camera or what surface.dimension says the camera should be.
+function variant(starter,cameraType,reject=false){
+  return `export async function createScene(ctx){
+    const {createScene}=await import('/render/${starter}.mjs');
+    const instance=await createScene(ctx);
+    if(!(instance.camera instanceof ctx.THREE.${cameraType}))throw Error('unexpected starter camera: '+instance.camera.type);
+    return {...instance,update(frame){
+      instance.update(frame);
+      instance.scene.background=new ctx.THREE.Color(${reject?'0x00ff00':'0xff0000'});
+      ${reject?"throw Error('intentional candidate update failure');":''}
+    }};
+  }\n`;
+}
 async function swap(project,pages,source,kind,stage){
-  const before=await Promise.all(pages.map(inspect));
-  // Only this single authored renderer changes. Respect the generated project's publication barrier.
+  const before=await Promise.all(pages.map(inspect)),offered=hash(source);
   const hold=path.join(project.dir,'.scene-hold');await writeFile(hold,'',{flag:'wx'});
-  try{await writeFile(path.join(project.dir,'renderer.mjs'),source);}finally{assert.equal(await realpath(hold),hold);await rm(hold);}
-  return Promise.all(pages.map(async(p,i)=>{
-    const old=before[i];await p.waitForFunction(seq=>window.gameLab.inspect().reports.at(-1).receiptSequence>seq,old.reports.at(-1).receiptSequence);
-    const now=await inspect(p),r=now.reports.at(-1);
+  try{await writeFile(path.join(project.dir,'render-scene.mjs'),source);}finally{assert.equal(await realpath(hold),hold);await rm(hold);}
+  await Promise.all(pages.map(async(p,i)=>{
+    const old=before[i];await p.waitForFunction(expected=>window.gameLab.inspect().latestReports.render?.renderHash===expected,offered);
+    const now=await inspect(p),r=now.latestReports.render;
+    assert.equal(r.channel,'render');assert.ok(r.receiptSequence>old.reports.at(-1).receiptSequence);
     assert.equal(r.kind,kind,JSON.stringify(r));assert.equal(r.stage,stage,JSON.stringify(r));
-    assert.deepEqual(now.frame,old.frame);assert.deepEqual(r.before,r.after);assert.equal(r.before.round,old.frame.round);
-    assert.equal(now.revision,old.revision);assert.equal(now.mounts,1);assert.equal(now.input.active,old.input.active);
-    assert.ok(now.sameBody&&now.sameCallbacks&&r.sameCallbacks&&r.sameBody);assert.equal(r.session,old.reports.at(-1).session);
-    assert.equal(r.appliedBundle,now.bundle);assert.notEqual(r.bundle,old.bundle);
-    if(kind==='retained'){assert.equal(now.bundle,old.bundle);assert.equal(now.edition,old.edition);}
-    else{assert.equal(now.bundle,r.bundle);assert.equal(now.edition,old.edition+1);}
-    return now;
+    assert.deepEqual(r.before,r.after);assert.equal(r.before.round,old.frame.round);
+    for(const key of ['frame','input','bundle','edition','revision','fault'])assert.deepEqual(now[key],old[key],key);
+    assert.equal(now.mounts,1);assert.ok(now.sameBody&&now.sameCallbacks&&r.sameCallbacks&&r.sameBody);
+    assert.deepEqual(now.latestReports.game,old.latestReports.game,'native save must not publish a game release');
+    assert.equal(r.session,old.reports.at(-1).session);assert.equal(r.appliedBundle,old.bundle);
+    assert.equal(r.activeRenderHash,now.render.hash);
+    if(kind==='retained'){
+      assert.match(r.detail,/intentional candidate update failure/);assert.deepEqual(now.render,old.render);
+    }else{assert.equal(now.render.hash,offered);assert.notEqual(now.render.contextId,old.render.contextId);}
   }));
 }
 // Read compositor screenshots, not WebGL's transient back buffer or adapter diagnostics.
-// Hash decoded RGBA bytes (not PNG encodings); color extents prove the actual mesh moved.
+// Isolate the bright teal player from the darker blue track. Include the outer columns
+// so the measured silhouette also detects clipping at the orthographic movement limits.
 async function pixels(p){
   const png=(await p.locator('#board').screenshot({style:'#release-feed {visibility:hidden !important}'})).toString('base64');
   return p.evaluate(async data=>{
     const bmp=await createImageBitmap(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],{type:'image/png'}));
     const canvas=new OffscreenCanvas(bmp.width,bmp.height),ctx=canvas.getContext('2d');ctx.drawImage(bmp,0,0);bmp.close();
     const {width,height}=canvas,rgba=ctx.getImageData(0,0,width,height).data;
-    const bins=Object.fromEntries(['red','green','cyan'].map(c=>[c,{n:0,minX:width,maxX:-1,minY:height,maxY:-1}]));
-    for(let i=0;i<rgba.length;i+=4){
-      const [r,g,b]=[rgba[i],rgba[i+1],rgba[i+2]];
-      const hit=r>140&&r>2*g&&r>2*b?'red':g>140&&g>2*r&&g>2*b?'green':g>150&&b>150&&r<g*.75?'cyan':null;
-      if(!hit)continue;const bin=bins[hit],x=(i/4)%width,y=Math.floor(i/4/width);
-      bin.n++;bin.minX=Math.min(x,bin.minX);bin.maxX=Math.max(x,bin.maxX);bin.minY=Math.min(y,bin.minY);bin.maxY=Math.max(y,bin.maxY);
+    const margin=12,corner=4*(margin*width+margin),background=Array.from(rgba.slice(corner,corner+3));
+    let playerPixels=0,minX=width,maxX=-1;
+    for(let y=margin;y<height-margin;y++)for(let x=0;x<width;x++){
+      const i=4*(y*width+x),r=rgba[i],g=rgba[i+1],b=rgba[i+2];
+      if(g>150&&b>150&&r<g*.75){
+        playerPixels++;minX=Math.min(minX,x);maxX=Math.max(maxX,x);
+      }
     }
     const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',rgba)),b=>b.toString(16).padStart(2,'0')).join('');
-    return {width,...bins,digest};
+    return {background,playerPixels,minX,maxX,width,digest};
   },png);
 }
-async function verify3d(project){
-  const backends=['webgpu','webgl2'],pages=[],lanes=[];
-  for(const backend of backends){
-    const p=await open(project,backend,'3d');pages.push(p);lanes.push(await pausePopulated(p));
-    assert.ok((await pixels(p)).cyan.n>100,'generated 3D starter mesh visible');
-  }
-  const schema=lanes[0].frame.frameSchema;
-  const commands=(color,x)=>[['fill','#102539'],camera(50),mesh('gate','box',color,x)];
-  await swap(project,pages,paint(schema,commands('#ff0000',-1.5)),'paint','applied');
-  const left=await Promise.all(pages.map(pixels));
-  await swap(project,pages,paint(schema,commands('#00ff00',1.5)),'paint','applied');
-  const right=await Promise.all(pages.map(pixels));
-  for(let i=0;i<pages.length;i++){
-    assert.ok(left[i].red.n>100&&left[i].green.n===0&&left[i].red.maxX<left[i].width/2,'red box at left');
-    assert.ok(right[i].green.n>100&&right[i].red.n===0&&right[i].green.minX>right[i].width/2,'green box at right');
-    assert.notEqual(right[i].digest,left[i].digest);
-  }
-  // A valid prefix would visibly move/recolor the object if staging partially applied a bad plan.
-  const rejected=await swap(project,pages,paint(schema,[...commands('#ff0000',-1.5),mesh('bad','unknown','#ff0000',0)]),'retained','preflight.paint');
-  for(let i=0;i<pages.length;i++){
-    assert.deepEqual(rejected[i].frame,lanes[i].frame);assert.equal((await pixels(pages[i])).digest,right[i].digest,'every paused board pixel must survive rejection');
-    console.log(`PASS 3d/${backends[i]}: round=${lanes[i].frame.round}, steps=${lanes[i].frame.steps}, x=${lanes[i].frame.player.x}, revision=${lanes[i].revision}, mounts=1, identities preserved; left/red=${left[i].red.n}px -> right/green=${right[i].green.n}px; retained/preflight.paint RGBA=${right[i].digest.slice(0,16)}`);
-    await pages[i].close();
+function assertPlayerVisible(picture,frame,dimension){
+  assert.ok(picture.playerPixels>100,`missing teal player at x=${frame.player.x}: ${picture.playerPixels} pixels`);
+  if(dimension==='2d'){
+    // Map CSS screenshot pixels back to the starter's 640-wide playing field.
+    const scale=640/picture.width,left=picture.minX*scale,right=(picture.maxX+1)*scale;
+    const x=frame.player.x;
+    assert.ok(Math.abs(left-(x-12))<=1.5&&Math.abs(right-(x+12))<=1.5,
+      `expected the full player from ${x-12} to ${x+12}, measured ${left} to ${right}`);
   }
 }
-async function verify2d(project){
-  const p=await open(project,'webgl2','2d');const s=await inspect(p);
-  assert.ok((await pixels(p)).cyan.n>100,'generated 2D Three starter mesh visible');
-  // Same-size planes at different depths must occupy the same pixels under orthographic projection.
-  await swap(project,[p],paint(s.frame.frameSchema,[['fill','#102539'],camera(8),mesh('far','plane','#ff0000',-2),mesh('near','plane','#00ff00',2,2)]),'paint','applied');
-  const {red,green}=await pixels(p);assert.ok(red.n>100&&green.n>100&&red.maxX<green.minX);
-  for(const axis of ['X','Y'])assert.ok(Math.abs((red['max'+axis]-red['min'+axis])-(green['max'+axis]-green['min'+axis]))<=2,`orthographic extents: ${JSON.stringify({red,green})}`);
-  console.log(`PASS 2d/three: orthographic equal-sized planes at z=0/2 (${red.n}/${green.n} pixels)`);await p.close();
+async function verifyThree(project,dimension,cameraType){
+  const starter=hash(await readFile(path.join(project.dir,'render-scene.mjs')));
+  const backends=['webgpu','webgl2'],pages=[],lanes=[],before=[];
+  for(const backend of backends){
+    const p=await open(project,backend,dimension);pages.push(p);
+    if(dimension==='2d'){
+      for(const edge of [12,628]){
+        const {frame}=await moveAndPause(p,edge);assert.equal(frame.player.x,edge);
+        assertPlayerVisible(await pixels(p),frame,dimension);
+      }
+    }
+    const lane=await moveAndPause(p,320);assert.equal(lane.render.hash,starter);lanes.push(lane);
+    const picture=await pixels(p);assertPlayerVisible(picture,lane.frame,dimension);before.push(picture);
+  }
+  await swap(project,pages,variant(starter,cameraType),'paint','render.applied');
+  const after=await Promise.all(pages.map(pixels));
+  for(const [i,picture] of after.entries()){
+    const [r,g,b]=picture.background;assert.ok(r>140&&r>2*g&&r>2*b,`native scene background: ${picture.background}`);
+    assertPlayerVisible(picture,lanes[i].frame,dimension);assert.notEqual(before[i].digest,picture.digest);
+  }
+  await swap(project,pages,variant(starter,cameraType,true),'retained','render.preflight');
+  for(const [i,p] of pages.entries()){
+    assert.equal((await pixels(p)).digest,after[i].digest,'every paused board pixel must survive rejection');
+    const {frame,revision}=lanes[i];
+    console.log(`PASS ${dimension}/${backends[i]} ${cameraType}: round=${frame.round}, steps=${frame.steps}, x=${frame.player.x}, score=${frame.score}, revision=${revision}, mounts=1, identities preserved; render.applied → render.preflight retained RGBA=${after[i].digest.slice(0,16)}`);
+    await p.close();
+  }
+}
+function verifyRejectedOption(){
+  const target=path.join(temp,'unsupported');
+  const r=spawnSync(process.execPath,['tools/create-game.mjs',target,'--dimension','3d','--paint','quickjs'],{cwd:root,env,encoding:'utf8'});
+  if(r.error)throw r.error;
+  assert.equal(r.status,1,r.stderr);assert.match(r.stderr,/--paint/);assert.equal(existsSync(target),false);
+}
+function browserExecutable(){
+  if(process.env.CHROMIUM_PATH)return process.env.CHROMIUM_PATH;
+  const bundled=chromium.executablePath();
+  if(process.platform==='win32'&&!existsSync(bundled)){
+    const chrome=path.join(process.env.ProgramFiles||'C:/Program Files','Google','Chrome','Application','chrome.exe');
+    if(existsSync(chrome))return chrome;
+  }
+  return bundled;
 }
 try{
+  verifyRejectedOption();
+  const executablePath=browserExecutable();
+  browser=await chromium.launch({headless:true,executablePath,args:['--enable-unsafe-webgpu','--enable-unsafe-swiftshader']});
+  console.log(`Chromium ${browser.version()} (${executablePath})`);
   const defaultGame=await generate('default',[],false);
   const spatial=await generate('spatial',['--dimension','3d'],true);
   const flat=await generate('flat',['--dimension','2d','--renderer','three'],true);
-  const windowsChrome='C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-  const executablePath=process.env.CHROMIUM_PATH||(process.platform==='win32'&&existsSync(windowsChrome)?windowsChrome:undefined);
-  browser=await chromium.launch({headless:true,executablePath,args:['--enable-unsafe-webgpu','--enable-unsafe-swiftshader']});
-  console.log(`Chromium ${browser.version()}`);
   const canvas=await open(defaultGame,'canvas2d','2d');await canvas.close();console.log('PASS default: Canvas2D, no installed/locked/requested Three dependency');
   const missing=await open(spatial,'none','3d');await missing.close();console.log('PASS neither API: boot.graphics, visible support notice, reported mounts=0, no game or input');
-  await verify3d(spatial);await verify2d(flat);
+  await verifyThree(spatial,'3d','PerspectiveCamera');await verifyThree(flat,'2d','OrthographicCamera');
 }finally{
   try{await browser?.close();}finally{
     await Promise.all(servers.map(async s=>{if(s.pid&&s.exitCode===null&&s.signalCode===null){const done=once(s,'exit');s.kill();await done;}}));

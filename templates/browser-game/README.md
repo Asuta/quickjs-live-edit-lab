@@ -17,7 +17,8 @@
 | 文件 | 职责 |
 | --- | --- |
 | `game.mjs` | QuickJS 玩法工厂；`bindings()` 配键，`input/tick/view` 接收事件、步进并返回 JSON 帧。改键位和玩法一起发布。 |
-| `renderer.mjs` | 根据帧生成当前渲染器的绘制指令，`frameSchema` 必须和玩法一致。 |
+| `renderer.mjs` | 场景包必需的 QuickJS 模块，`frameSchema` 必须和玩法一致。Canvas 2D 在这里生成绘图指令；Three.js 只保留帧格式与协议接口。 |
+| `render-scene.mjs` | 仅 Three.js 项目：在浏览器里直接定义场景、相机、材质，以及如何用玩法帧更新画面。 |
 | `input.mjs` | 浏览器设备适配器，仅收集事实。独立热换，失败保留原监听；普通改键无需改它。 |
 | `listeners.json` | 可选画布监听，默认 `[]`。需要它时避免与自己的键位同时认领同一事件。 |
 | `migration.mjs` | 旧→新数据版本的业务策略，不负责重开。 |
@@ -30,7 +31,7 @@
 
 ### 为本次热更新附一句说明（可选）
 
-在游戏根目录操作，先暂停发布，再编辑源码，最后按实际变更的通道写说明。例如 PowerShell：
+为场景包或设备输入适配器写说明时，在游戏根目录先暂停发布，再编辑源码，最后只为实际改动的通道写说明。例如 PowerShell：
 
 ```powershell
 New-Item -ItemType File .scene-hold -ErrorAction Stop
@@ -41,29 +42,19 @@ node runtime/release-note.mjs input "新增手柄输入"
 Remove-Item -LiteralPath .scene-hold
 ```
 
-`scene` 对应整套玩法、画法、监听与迁移，`input` 仅对应设备适配器。改键位通常只写 `scene`。说明限 1–160 个字符、单行；CLI 打印对应版本哈希，两通道的说明不会覆盖彼此。每次 CLI 写入的说明只用于一次匹配的发布。手动回退到相同源码时会显示默认提示，即使中途重启过开发服务。若需要给回退写一句说明，可在解除暂停前重新运行 CLI。只改说明不会再发布，不能给已发出的更新补回执。仍以玩家页的实际应用/保留回执为准。
+`scene` 说明只绑定场景包（玩法、QuickJS 画法接口、监听与迁移），`input` 说明只绑定设备适配器。改键位通常只写 `scene`。只改 Three.js 的 `render-scene.mjs` 时直接保存，页面使用独立 `render` 通道的默认提示，不运行上述 CLI。
+
+说明限 1–160 个字符、单行；CLI 打印对应版本哈希，`scene` 和 `input` 的说明不会覆盖彼此。每次 CLI 写入的说明只用于一次匹配的发布。手动回退到相同源码时会显示默认提示，即使中途重启过开发服务。若需要给回退写一句说明，可在解除暂停前重新运行 CLI。只改说明不会再发布，不能给已发出的更新补回执。仍以玩家页的实际应用/保留回执为准。
 
 候选玩法会先在单独的 QuickJS 实例中开局、试走和读帧。预检超出执行预算会给出 `retained`。把视图需要的局内数据（例如本局最高分）保存在 `startGame` 捕获的 `state` 中；如果 `view()` 或它调用的函数读取未纳入投影的可变全局值，框架会拒绝该次投影并保留当前局。
 
-## Three.js 项目的画法
+## Three.js 项目的原生浏览器画法
 
-选择 `three` 的项目在开局前初始化 WebGPU 或 WebGL 2。两者均不可用时，页面会显示设备要求，回执为 `boot-error / boot.graphics`。Three.js 模块随项目的 npm 依赖安装，由本机开发服务器提供。
+新建普通 2D 项目默认使用 Canvas 2D。指定 `--dimension 2d --renderer three` 时生成浏览器原生 Three.js 场景，使用正交相机；`--dimension 3d` 默认生成浏览器原生 Three.js 场景，使用透视相机。创建规则不改变已有项目的运行时快照。
 
-画法的 `draw(frame, surface)` 返回一组指令。第一条设置背景，第二条设置相机，之后每条 `mesh` 描述一个可见对象。以下是一个可以放进 `draw` 的示例：
+Three.js 项目在开局前初始化 WebGPU 或 WebGL 2。两者均不可用时，页面会显示设备要求，回执为 `boot-error / boot.graphics`。Three.js 模块随项目的 npm 依赖安装，由本机开发服务器提供。
 
-```js
-return [
-  ['fill', '#102539'],
-  ['camera', [0, 0, 8], [0, 0, 0], surface.dimension === '3d' ? 50 : 8],
-  ['mesh', 'player', 'box', '#71e4d6', [0, 0, 0], [0, 0, 0], [1, 1, 1]],
-];
-```
-
-相机的两个向量依次为世界坐标中的机位和注视点。最后一项在 3D 下是透视相机的垂直视场角（度），在 2D 下是正交相机的可见高度（世界单位）。网格依次填写稳定 ID、内置模型名（`box`、`plane` 或 `sphere`）、十六进制颜色、位置、欧拉旋转角（弧度）与缩放。每帧列出所有可见网格；同一对象沿用相同 ID。宿主管理模型和材质。要体验画面热更，可在游戏暂停时修改方块颜色并保存；出现未知模型名时，页面应显示 `retained / preflight.paint` 并保留原画面。
-
-## 原生浏览器画法
-
-本项目的画法模式为 `__GAME_PAINT__`。`browser` 模式在 `render-scene.mjs` 导出 `createScene({THREE, renderer, surface, resources, signal})`，返回 `{scene, camera, update(frame)}`。可在工厂中直接定义光源、雾或材质，用 `resources.own()` 登记待释放的几何体、材质与纹理。`update` 按当前玩法帧同步绘制，可重复执行。同局保存后查看 `channel: render` 和 `stage: render.applied`；失败时 `activeRenderHash` 仍指向旧模块。`renderer.mjs` 在此模式只声明玩法帧格式。原生画法在浏览器主线程运行，仅用于受信任的项目代码。
+在 `render-scene.mjs` 导出 `createScene({THREE, renderer, surface, resources, signal})`，返回 `{scene, camera, update(frame)}`。可在工厂中直接定义光源、雾或材质，用 `resources.own()` 登记待释放的几何体、材质与纹理。`update` 同步接收玩法帧的副本，可对同一帧重复执行。要体验画面热更，可在游戏暂停时修改方块材质颜色并保存，查看 `channel: render` 和 `stage: render.applied`；候选画法被拒绝时，`activeRenderHash` 仍指向旧模块。原生画法在浏览器主线程运行，仅用于受信任的项目代码；其 DOM、全局或网络副作用不在回滚范围内。
 
 一起修改 `view()` 和读取该帧的浏览器画法时，用 `.scene-hold` 把两个文件作为一批保存。候选画法会在独立实例中校验新开局、试走以及当前局投影帧，再提交并呈现经过 GPU 校验的画面。页面回执的 `byChannel.game` 和 `byChannel.render` 分别显示两条通道的最近结果。若绘制在运行中抛错，保存修好的画法后即可继续原局。
 

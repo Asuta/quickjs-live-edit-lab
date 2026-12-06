@@ -24,28 +24,24 @@ function sceneFallback(previous,offer){
 
 const $=id=>document.getElementById(id);
 async function load(url){const r=await fetch(url);if(!r.ok)throw Error(`${url}: HTTP ${r.status}`);return r;}
-async function openSurface(board,dimension,renderer,browserRender,renderOffer){
+async function openSurface(board,dimension,renderer,renderOffer){
   if(dimension!=='2d'&&dimension!=='3d')throw Error(`未知游戏维度：${dimension}`);
-  if(browserRender){
-    if(renderer!=='three')throw Error('浏览器场景模块需要 Three.js');
+  if(renderer==='three'){
     const {createBrowserRenderHost}=await import('/browser-render-host.mjs');
     return createBrowserRenderHost(board,{dimension,offer:renderOffer});
-  }
-  if(renderer==='three'){
-    const {createThreeSurface}=await import('/three-surface.mjs');
-    return createThreeSurface(board,{dimension});
   }
   if(renderer==='canvas2d'&&dimension==='2d')return createSurface(board);
   throw Error(`不支持的渲染配置：${dimension} / ${renderer}`);
 }
 
-async function boot({attach,onFrame,browserRender=false,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close){
+async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close){
+  const browserRender=renderer==='three';
   const [wasm,first]=await Promise.all([load('/engine.wasm').then(r=>r.arrayBuffer()),load('/scene').then(r=>r.json())]);
   Object.assign(bootstrap,{stage:'boot.protocol',protocol:first?.protocol,bundle:first?.bundle});
   if(first?.protocol!==3)throw Error('需要场景协议 3，无法使用旧宿主');
   const {requireOffer,requireMigrationEngine,declaration,applyRelease}=await import('/migration-host.mjs');
   requireOffer(first);bootstrap.stage='boot.graphics';
-  const original=$('board'),display=await openSurface(original,dimension,renderer,browserRender,first.render),session=bootstrap.session;
+  const original=$('board'),display=await openSurface(original,dimension,renderer,first.render),session=bootstrap.session;
   onClose(()=>display.close?.());
   const board=display.board??original;
   bootstrap.surface=display.surface;

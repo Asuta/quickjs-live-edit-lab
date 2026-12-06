@@ -17,6 +17,8 @@ export function createScene({THREE,surface,resources}) {
     const mesh=new THREE.Mesh(geometry,material);mesh.scale.set(w,h,d);scene.add(mesh);return mesh;
   };
   const track=box(0x294555,12.8,.16,2.4);track.position.y=-.46;
-  const player=box(0x71e4d6,.68,.68,.68);
+  // The 2D player is 24 game pixels wide and its center stops 12 pixels from either edge.
+  const size=flat?24/50:.68;
+  const player=box(0x71e4d6,size,size,size);
   return {scene,camera,update(frame){player.position.set((frame.player.x-320)/50,(180-frame.player.y)/50,0);}};
 }

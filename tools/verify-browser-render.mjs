@@ -25,7 +25,7 @@ function npm(cwd, ...args) {
   assert.equal(result.status, 0, `npm ${args.join(' ')}`);
 }
 async function start() {
-  npm(root, 'run', 'create:game', '--', project, '--dimension', '3d', '--paint', 'browser');
+  npm(root, 'run', 'create:game', '--', project, '--dimension', '3d');
   npm(project, 'ci', '--no-audit', '--no-fund');
   assert.equal(JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8')).scripts.start, 'node server.mjs');
   server = spawn(process.execPath, ['server.mjs'], {cwd:project, env:{...env, PORT:'0'}, stdio:['ignore','pipe','pipe']});
