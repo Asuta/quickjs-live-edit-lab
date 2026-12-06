@@ -20,12 +20,30 @@ npm start
 
 生成器验证发行清单中的 SHA-256 和 WASM 导出，**不会下载引擎，也不会临时调用 Zig**。新目录自带运行时、锁定依赖和许可，可以移到仓库外单独开发。已有目标目录会被拒绝，不会覆盖。指定 `PORT` 可以并行启动不同项目（默认 `4391`，`0` 表示选择空闲端口）。
 
+### 选择渲染器
+
+| 游戏需求 | 创建命令（在仓库根目录执行） | 相机与启动条件 |
+| --- | --- | --- |
+| 普通 2D | `npm run create:game -- ./games/flat` | Canvas 2D，项目只安装模板所需依赖。 |
+| 指定 Three.js 的 2D | `npm run create:game -- ./games/flat-gpu --dimension 2d --renderer three` | 正交相机，游戏保留 2D 坐标和规则。 |
+| 3D | `npm run create:game -- ./games/spatial --dimension 3d` | 透视相机，由 Three.js 渲染 3D 场景。 |
+
+Three.js 项目使用本地安装的锁定版本。浏览器在开局前尝试 WebGPU，再尝试 WebGL 2；两者均不可用时，页面提示设备要求并停在启动页。可在页面回执的 `surface.backend` 查看实际后端。上述命令均支持 `--title`。
+
+### 同一局热换原生 Three.js 场景
+
+创建时加 `--paint browser`，例如 `npm run create:game -- ./games/spatial-live --dimension 3d --paint browser`。在生成的 `render-scene.mjs` 中直接使用 Three.js 的光源、雾、材质和几何体。改动玩法帧及其画法时，用 `.scene-hold` 一起发布。浏览器在独立画法实例里试画候选帧，通过最终帧的 GPU 校验后，才提交并呈现该帧。独立更换画法也使用这一校验。若旧画法运行中抛错，修复画法后，宿主会恢复原局的输入和时钟，并刷新仪表。
+
+页面回执的 `byChannel.game` 和 `byChannel.render` 分别保留最近一次结果。`/status` 的 `reports` 可按会话和通道查询，未标通道的记录属于玩法。`render.hash` 是服务器发布的画法版本，回执的 `activeRenderHash` 是页面实际使用的版本。
+
+模块导出 `createScene({THREE, renderer, surface, resources, signal})`，可以异步准备资源，返回 `{scene, camera, update(frame), dispose?}`。`update` 同步接收玩法帧的副本，可能对同一帧执行多次。用 `resources.own()` 登记可释放的资源，或用 `resources.defer()` 登记清理函数。宿主驱动时钟并呈现画面。原生模块是可信的浏览器项目代码；它直接产生的 DOM、全局或网络副作用不在回滚范围。粒子和镜头平滑等实例内历史随实例重建。哈希跟踪入口文件，固定路径的辅助模块仍遵循浏览器模块缓存规则。
+
 ## 从哪里改
 
 | 生成项目的文件 | 用途 |
 | --- | --- |
 | `game.mjs` | `bindings()` 决定物理按键的含义，`input/tick/view` 更新和描述当前局；键位和玩法一次发布。 |
-| `renderer.mjs` | 把帧转换为 Canvas 绘图指令，可独立更换画法。 |
+| `renderer.mjs` | 把帧转换为 Canvas 2D 绘图指令，或 Three.js 相机与网格指令，可独立热更。 |
 | `input.mjs`、`listeners.json` | 设备事件适配器、额外画布监听。只接收/转发事实，普通改键无需改动这里。 |
 | `migration.mjs` | 明确支持的旧→新数据版本和允许写入的标量字段，新开局不重放迁移。 |
 | `main.mjs`、`index.html`、`style.css` | 项目自己的页面和开发工具接线；改变 DOM/宿主需要重新加载。 |
@@ -54,6 +72,9 @@ npm run verify:adapters
 # 从临时独立项目检查浏览器收到的同局升级回执。
 npx playwright install chromium
 npm run verify:upgrade
+# 需可初始化 WebGPU 和 WebGL 2 的 Chromium，另验真实 GPU 画面和拒绝启动路径。
+npm run verify:three
+npm run verify:browser-render
 ```
 
 也可用 `CHROMIUM_PATH` 指定本机 Chromium。发布验收会安装临时项目自己的锁定依赖，验证同局改键与改速度、拒绝保留、合法迁移、新开局不重放；不依赖旧游戏、私有 `node_modules` 或编译缓存。日常改游戏只看热更回执，手感由开发者试玩。

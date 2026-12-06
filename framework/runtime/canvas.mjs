@@ -4,7 +4,7 @@ export function createSurface(canvas){
  const visible=canvas.getContext('2d');const scratch=document.createElement('canvas');scratch.width=canvas.width;scratch.height=canvas.height;const ctx=scratch.getContext('2d');
  const canShake=typeof canvas.animate==='function';
  const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
- const surface=Object.freeze({width:canvas.width,height:canvas.height,protocol:1,shake:canShake});
+ const surface=Object.freeze({width:canvas.width,height:canvas.height,protocol:1,backend:'canvas2d',dimension:'2d',shake:canShake});
  let stagedShake=null,motion=null;
  function stage(list){
    stagedShake=null;

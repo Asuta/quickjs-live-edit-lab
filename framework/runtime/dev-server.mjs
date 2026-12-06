@@ -17,7 +17,11 @@ const contentTypes={html:'text/html; charset=utf-8',css:'text/css; charset=utf-8
 
 // gameDir is a directory URL; staticFiles overrides/extends only trusted startup mappings.
 export async function startDevServer({gameDir:here,staticFiles={},parse,validateListeners,
-  checkDependencies,editor,migration=false,port,urlLabel='GAME_URL'}){
+  checkDependencies,editor,migration=false,renderModule,port,urlLabel='GAME_URL'}){
+  // Startup chooses one project-root file, never a URL or path from a request.
+  if(renderModule!==undefined&&(typeof renderModule!=='string'||!/^[-\w]+(?:\.[-\w]+)*\.mjs$/.test(renderModule)))
+    throw Error('renderModule 必须是项目根目录下的 .mjs 文件名');
+  const renderFile=renderModule===undefined?null:new URL(renderModule,here);
   const protocol=migration?3:2;
   const capabilities={sceneProtocol:protocol,businessMigration:migration?'available':'not-integrated',
     migrationProtocol:migration?1:0,migrationScope:migration?'forward-version/top-level-scalar':null,
@@ -27,13 +31,16 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   const ast=source=>parse(source,{ecmaVersion:2022,sourceType:'module'});
   const inputFile=new URL('input.mjs',here),inputSnapshots=new Map();
   const inputEvent=offer=>`event: input\ndata: ${JSON.stringify(offer)}\n\n`;
-  const sources=[inputFile,game,paint,keys,...(migration?[migrationFile]:[])];
+  const renderSnapshots=new Map();
+  const renderEvent=offer=>`event: render\ndata: ${JSON.stringify(offer)}\n\n`;
+  const publicationEvent=(scene,render,changed)=>`event: publication\ndata: ${JSON.stringify({scene,render,changed})}\n\n`;
+  const sources=[inputFile,game,paint,keys,...(migration?[migrationFile]:[]),...(renderFile?[renderFile]:[])];
   const channels=['scene','input'];
   const notes=channels.map(channel=>releaseNoteFile(here,channel));
   const [takeSceneNote,takeInputNote]=await Promise.all(channels.map(channel=>createNoteConsumer(here,channel)));
   const optional=new Set(notes),filesToScan=[...sources,...notes];
-  const readForPublication=file=>optional.has(file)?readReleaseNote(file):readSource(file,file===inputFile||file===migrationFile);
-  let inputOffer,writeGeneration=0;
+  const readForPublication=file=>optional.has(file)?readReleaseNote(file):readSource(file,file===inputFile||file===migrationFile||file===renderFile);
+  let inputOffer,renderOffer,writeGeneration=0;
   function valueOf(result){if(result.status==='rejected')throw result.reason;return result.value;}
   // Called only after the entire batch is stable. Validation/installation has no await gap.
   function refreshInput(input,note){
@@ -55,6 +62,32 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     if(inputOffer?.hash===hash&&inputOffer.error===error)return;
     inputOffer={hash,...(error?{error}:{}),...(summary?{summary}:{})};
     for(const res of subscribers)send(res,inputEvent(inputOffer));
+  }
+  // Browser ESM is trusted project code, never evaluated by the server or bundled into QuickJS.
+  // Its immutable URL lives under /render/, not next to the authored file. Static imports and
+  // re-exports must name JS routes from the server allowlist (e.g. /three/three.webgpu.js).
+  // Linking, dynamic imports and startup failures are still the browser host's responsibility.
+  function refreshRender(result){
+    let hash,error;
+    try{
+      const source=valueOf(result);hash=digest(source);
+      if(!renderSnapshots.has(hash)){
+        // A rejected save is polled just like a good one. Don't repeatedly parse unchanged bytes.
+        if(renderOffer?.hash===hash&&renderOffer.error)return;
+        for(const n of ast(source).body){
+          if(!n.source)continue;
+          const url=n.source.value;
+          if(!url.startsWith('/')||url.startsWith('//')||!files.get(url)?.[1].startsWith('text/javascript;'))
+            throw Error(`浏览器画法只支持已映射的站内绝对 JS 模块路径：${url}`);
+        }
+      }else if(renderSnapshots.get(hash)!==source){throw Error('浏览器画法版本哈希冲突');}
+      if(renderOffer?.hash!==hash||renderOffer.error){
+        renderSnapshots.delete(hash);renderSnapshots.set(hash,source);
+      }
+    }catch(e){error=e.message;hash??=digest(`render-error:${error}`);}
+    if(renderOffer?.hash===hash&&renderOffer.error===error)return;
+    renderOffer=error?{hash,error}:{hash};
+    for(const res of subscribers)send(res,renderEvent(renderOffer));
   }
   const phases=new Set(['boot','boot-error','paint','direct','migrated','synced','retained','installed-error']);
   const subscribers=new Set(), reports=new Map();
@@ -96,45 +129,68 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     if(res.destroyed||res.writableLength>512*1024){res.destroy();subscribers.delete(res);return;}
     res.write(chunk);
   }
+  function selectBoot(){boot=renderFile?{...latest,render:renderOffer}:latest;}
+  function refreshScene(batch,sceneNote){
+    let source='',paintSource='',listenerText='',migrationText='',error,stage='publish.read';
+    try{
+      [source,paintSource,listenerText]=batch.slice(1,4).map(valueOf);
+      if(migration){stage='publish.migration';migrationText=valueOf(batch[4]);}
+    }catch(e){error=e.message;}
+    const hash=digest(source),paintHash=digest(paintSource),listenerHash=digest(listenerText);
+    const migrationHash=migration?digest(migrationText):undefined;
+    const parts=[hash,paintHash,listenerHash];if(migration)parts.push(migrationHash);if(error)parts.push(stage,error);
+    const bundle=sceneBundleHash(parts);
+    const summary=takeSceneNote(sceneNote,error?undefined:bundle);
+    if(latest?.bundle===bundle)return;
+    const header={protocol,seq:++seq,hash,paintHash,listenerHash,bundle,...(summary?{summary}:{}),...(migration?{migrationProtocol:1,migrationHash}:{})};
+    try{
+      if(error)throw Error(error);
+      stage='publish.game';const shape=shapeOf(source);
+      stage='publish.renderer';const schema=schemaOf(paintSource);
+      stage='publish.listeners';const bindings=validateListeners(JSON.parse(listenerText));
+      stage='publish.migration';const policy=migration?{migrationSource:migrationDeclaration(migrationText)}:{};
+      latest={...header,shape,schema,source,paintSource,bindings,...policy};
+    }catch(e){latest={...header,stage,error:`${stage}: ${e.message}`};}
+  }
   let reading=false,again=false;
   async function refresh(){
     if(reading){again=true;return;}
     reading=true;
     try{
-      let source='',paintSource='',listenerText='',migrationText='',error,sceneNote,stage='publish.read';
+      let batch;
       try{
-        const batch=await readPublication(here,filesToScan,readForPublication,()=>writeGeneration,optional);
-        if(!batch)return;
-        // Missing/malformed notes simply have no value. Dedupe still uses only code identity.
-        const [sceneResult,inputResult]=batch.slice(sources.length);
-        sceneNote=sceneResult.value;
-        refreshInput(batch[0],inputResult.value);
-        [source,paintSource,listenerText]=batch.slice(1,4).map(valueOf);
-        if(migration){stage='publish.migration';migrationText=valueOf(batch[4]);}
-      }catch(e){error=e.message;}
-      const hash=digest(source),paintHash=digest(paintSource),listenerHash=digest(listenerText);
-      const migrationHash=migration?digest(migrationText):undefined;
-      const parts=[hash,paintHash,listenerHash];if(migration)parts.push(migrationHash);if(error)parts.push(stage,error);
-      const bundle=sceneBundleHash(parts);
-      const summary=takeSceneNote(sceneNote,error?undefined:bundle);
-      if(latest?.bundle===bundle)return;
-      const header={protocol,seq:++seq,hash,paintHash,listenerHash,bundle,...(summary?{summary}:{}),...(migration?{migrationProtocol:1,migrationHash}:{})};
-      try{
-        if(error)throw Error(error);
-        stage='publish.game';const shape=shapeOf(source);
-        stage='publish.renderer';const schema=schemaOf(paintSource);
-        stage='publish.listeners';const bindings=validateListeners(JSON.parse(listenerText));
-        stage='publish.migration';const policy=migration?{migrationSource:migrationDeclaration(migrationText)}:{};
-        latest={...header,shape,schema,source,paintSource,bindings,...policy};
-        // Fresh P3 clients start directly at the latest syntactically valid release. They have no live data to migrate.
-        if(!boot||migration)boot=latest;
-      }catch(e){latest={...header,stage,error:`${stage}: ${e.message}`};}
-      for(const res of subscribers)send(res,`data: ${JSON.stringify(latest)}\n\n`);
+        batch=await readPublication(here,filesToScan,readForPublication,()=>writeGeneration,optional);
+      }catch(e){
+        // A metadata failure is not a stable snapshot. Keep the last pair and retry on watch/poll.
+        if(!latest)throw e;
+        console.error('发布快照读取失败',e.message);return;
+      }
+      if(!batch)return;
+      const oldScene=latest,oldRender=renderOffer;
+      // Notes follow all sources, including the optional renderer. Rejected note reads have no value.
+      const [sceneResult,inputResult]=batch.slice(sources.length);
+      refreshInput(batch[0],inputResult.value);
+      if(renderFile)refreshRender(batch[sources.length-1]);
+      refreshScene(batch,sceneResult.value);
+      const changed={scene:latest!==oldScene,render:renderOffer!==oldRender};
+      if(!changed.scene&&!changed.render)return;
+      // Fresh P3 clients boot the latest valid scene. P2 retains its acknowledged bundle;
+      // only advance its render half if that bundle actually occurs in this stable batch.
+      if(!latest.error&&(!boot||!renderOffer?.error&&(migration||renderFile&&boot.bundle===latest.bundle)))selectBoot();
+      // A rejected scene or unacknowledged P2 offer can leave /scene pinned for many saves.
+      // Its immutable renderer must remain fetchable even if the ordinary cache turns over.
+      if(renderSnapshots.size>16){
+        for(const hash of renderSnapshots.keys())if(hash!==boot?.render?.hash){renderSnapshots.delete(hash);break;}
+      }
+      const legacy=changed.scene?`data: ${JSON.stringify(latest)}\n\n`:'';
+      const paired=renderFile?publicationEvent(latest,renderOffer,changed):'';
+      for(const res of subscribers)send(res,legacy+paired);
     }finally{reading=false;if(again){again=false;void refresh();}}
   }
 
   const policyAsset=migration?{'/migration-host.mjs':'runtime/migration-host.mjs'}:{};
-  const files=new Map(Object.entries({...browserGameAssets,...policyAsset,...staticFiles}).map(([route,name])=>{
+  const renderAsset=renderFile?{'/browser-render-host.mjs':'runtime/browser-render-host.mjs'}:{};
+  const files=new Map(Object.entries({...browserGameAssets,...policyAsset,...renderAsset,...staticFiles}).map(([route,name])=>{
     const file=new URL(name,here),type=contentTypes[file.pathname.split('.').pop()]??'application/octet-stream';
     return [route,[file,type]];
   }));
@@ -151,10 +207,19 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
         if(version&&inputSnapshots.has(version)){
           res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'});res.end(inputSnapshots.get(version));return;
         }
-        if(path==='/status'){json(res,{bundle:latest.bundle,boot:boot.bundle,error:latest.error,stage:latest.stage,capabilities,subscribers:subscribers.size,reports:[...reports.values()],input:inputOffer});return;}
+        if(renderFile&&path==='/render'){json(res,renderOffer);return;}
+        if(renderFile&&path.startsWith('/render/')){
+          const version=/^\/render\/([0-9a-f]{16})\.mjs$/.exec(path)?.[1];
+          if(!renderSnapshots.has(version)){json(res,{error:'not found'},404);return;}
+          res.writeHead(200,{'Content-Type':contentTypes.mjs,'Cache-Control':'private, max-age=31536000, immutable'});
+          res.end(renderSnapshots.get(version));return;
+        }
+        if(path==='/status'){json(res,{bundle:latest.bundle,boot:boot.bundle,error:latest.error,stage:latest.stage,capabilities,subscribers:subscribers.size,reports:[...reports.values()].flatMap(channels=>[...channels.values()]),input:inputOffer,render:renderOffer});return;}
         if(path==='/host-events'){
           res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Connection':'keep-alive'});
-          subscribers.add(res);res.once('close',()=>subscribers.delete(res));send(res,`retry: 1000\ndata: ${JSON.stringify(latest)}\n\n${inputEvent(inputOffer)}`);return;
+          subscribers.add(res);res.once('close',()=>subscribers.delete(res));
+          const paired=renderFile?renderEvent(renderOffer)+publicationEvent(latest,renderOffer,{scene:true,render:true}):'';
+          send(res,`retry: 1000\ndata: ${JSON.stringify(latest)}\n\n${inputEvent(inputOffer)}${paired}`);return;
         }
         if(files.has(path)){
           const [file,type]=files.get(path);const bytes=await readFile(file);
@@ -167,11 +232,16 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
         for await(const chunk of req){bytes+=chunk.length;if(bytes>8192){json(res,{error:'receipt too large'},413);return;}chunks.push(chunk);}
         const report=JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if(typeof report.session!=='string'||!/^[-\w]{1,48}$/.test(report.session)||!phases.has(report.kind))throw Error('invalid receipt');
-        // Independent POSTs may arrive out of order when a bad save is immediately reverted.
-        const previous=reports.get(report.session);
+        const channel=report.channel??'game';
+        if(channel!=='game'&&channel!=='render')throw Error('invalid receipt channel');
+        const channels=reports.get(report.session)??new Map();
+        // Independent POSTs may arrive out of order, even across the two halves of one pair.
+        const previous=channels.get(channel);
         if(Number.isSafeInteger(previous?.receiptSequence)&&Number.isSafeInteger(report.receiptSequence)&&report.receiptSequence<=previous.receiptSequence){json(res,{ok:true});return;}
-        if(!migration&&!latest.error&&report.bundle===latest.bundle&&report.appliedBundle===latest.bundle&&report.kind!=='retained'&&report.kind!=='installed-error')boot=latest;
-        reports.set(report.session,{...report,at:Date.now()});if(reports.size>30)reports.delete(reports.keys().next().value);
+        if(channel==='game'&&!migration&&!latest.error&&report.bundle===latest.bundle&&report.appliedBundle===latest.bundle&&report.kind!=='retained'&&report.kind!=='installed-error')selectBoot();
+        channels.set(channel,{...report,at:Date.now()});
+        reports.delete(report.session);reports.set(report.session,channels);
+        if(reports.size>30)reports.delete(reports.keys().next().value);
         json(res,{ok:true});return;
       }
       json(res,{error:'not found'},404);
