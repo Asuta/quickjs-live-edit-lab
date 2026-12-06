@@ -8,6 +8,7 @@ import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {readPublication,sourceHash} from '../framework/runtime/publication.mjs';
 import {chromium,expect} from 'playwright/test';
+import {verifyFramePacing} from './verify-frame-pacing.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url)),temp=await mkdtemp(path.join(tmpdir(),'qjs-framework-'));
 const safe=await realpath(temp),project=path.join(temp,'starter'),opts={env:{...process.env,ZIG:'intentionally-unavailable'},stdio:'inherit'};
@@ -70,6 +71,7 @@ try{
   run([process.env.npm_execpath,'ci','--no-audit','--no-fund'],project);
   assert.equal(JSON.parse(await read('package.json')).scripts.start,'node server.mjs');
   const url=await start();browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
+  await verifyFramePacing(browser,{dir:project,url},'2d');
   const p=await open(url,true);assert.equal((await fetch(url+'edit/sessions')).status,404); // opt-in tools are off
   const feed=p.locator('#release-feed'), entries=feed.locator('.release-note');
   assert.equal(await feed.count(),1);assert.equal(await entries.count(),0);

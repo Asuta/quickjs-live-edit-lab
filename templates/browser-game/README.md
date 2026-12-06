@@ -27,6 +27,10 @@
 
 **输入**：浏览器传递普通数据，例如 `{v:1,type:'keyup',code:'Space',repeat:false,shift:false,ctrl:false,alt:false,meta:false,control:'',time:1234}`，通过 WASM 字符串接口送进 QuickJS。键盘按物理 `code`、指针按 `pointerId` 标识；点击控件附上 `control`。失焦、页面隐藏、设备适配器换版释放输入，多个来源同按一项动作时最后一个松开才停止。`view().captureKeys` 只声明要拦截默认行为的键，不决定玩法。比如想用 L 向右，给 `bindings()` 加 `KeyL:'right'` 即可。
 
+**普通出帧**：Canvas 2D 与 Three.js 共用宿主时钟。`command` 按顺序立即交给玩法；下一次显示回调先读取本帧设备采样，再推进所需的 60 Hz 固定步进，最后最多呈现一次。待开始、暂停或结束时，输入变化仍会触发一帧，之后停止空转。`onFrame` 通知的是实际呈现，不是每个输入事件。开局、现场编辑和热更新的验证／提交流程仍独立处理，不把预约绘制当成呈现成功。
+
+高频设备可以在 `installInput(api)` 内累加位移，并在事件处理器里调用 `api.beforeFrame(flush)`；`flush` 应是同一个同步函数，负责取出累计值、清零、再调用 `api.command(...)`。重复预约在该显示回调前只执行一次，输入适配器换版会丢弃旧版未执行的预约。不要为这个用途另开 `requestAnimationFrame`，也不要合并离散的按下／松开事件。此调度不启用动态模糊或其他视觉特效。
+
 **视图和事务**：薄模板的 `startGame` 返回 `{tick,input,view,body,collisionBody}`，`view()` 包含 `frameSchema`、`phase`、`round`、`score`，其余由游戏与画法约定。多文件升级时，可在项目根创建空文件 `.scene-hold`，改完一起保存后移除。输入设备模块是独立版本，键位映射则属于场景版本。修改 HTML、CSS、页面宿主或引擎后需要刷新，不是同局热换。
 
 ### 为本次热更新附一句说明（可选）

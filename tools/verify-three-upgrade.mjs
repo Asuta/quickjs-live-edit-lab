@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
+import {verifyFramePacing} from './verify-frame-pacing.mjs';
 
 if(!process.env.npm_execpath)throw Error('请使用 npm run verify:three 执行验收');
 const root=fileURLToPath(new URL('../',import.meta.url));
@@ -218,6 +219,7 @@ try{
   const flat=await generate('flat',['--dimension','2d','--renderer','three'],true);
   const canvas=await open(defaultGame,'canvas2d','2d');await canvas.close();console.log('PASS default: Canvas2D, no installed/locked/requested Three dependency');
   const missing=await open(spatial,'none','3d');await missing.close();console.log('PASS neither API: boot.graphics, visible support notice, reported mounts=0, no game or input');
+  await verifyFramePacing(browser,spatial,'3d');
   await verifyThree(spatial,'3d','PerspectiveCamera');await verifyThree(flat,'2d','OrthographicCamera');
 }finally{
   try{await browser?.close();}finally{

@@ -59,7 +59,8 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   const owned=createListenerHost(board,command),reports=[];onClose(()=>owned.close());
   let active=first,painter=vm.newPainter(first.paintSource),edition=1,seq=0,seen=first.bundle,frame;
   onClose(()=>{void pending.then(()=>painter.close());});
-  let raf=null,last=null,debt=0,closed=false,fault=null,holding=false;
+  let raf=null,last=null,debt=0,closed=false,fault=null,holding=false,inFrame=false;
+  let pendingFrame=null; // Most recent input projection; frame is the last successful presentation.
   const deferredInput=[], latestReports={};
   onClose(()=>{closed=true;stop();deferredInput.length=0;});
   const phases={ready:'待开始',playing:'进行中',paused:'已暂停',won:'已完成',lost:'已结束'};
@@ -71,7 +72,11 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     checkFrame(offer,f);display.stage(browserRender ? f : p.draw(f,display.surface));
   }
   function stop(){if(raf!==null)cancelAnimationFrame(raf);raf=last=null;debt=0;}
-  function clock(){if(closed||fault||holding||document.hidden||frame?.phase!=='playing')stop();else if(raf===null)raf=requestAnimationFrame(loop);}
+  function clock(){
+    if(closed||fault||holding||document.hidden){stop();return;}
+    if(!pendingFrame&&!inputHost.hasPending()&&frame?.phase!=='playing'){stop();return;}
+    if(raf===null&&!inFrame)raf=requestAnimationFrame(loop);
+  }
   function hold(){holding=true;stop();}
   function resume(){
     holding=false;
@@ -84,7 +89,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     $('score').textContent=f.score;$('phase').textContent=phases[f.phase];
     $('primary').disabled=f.phase==='playing';$('primary').textContent=({ready:'开始',paused:'继续',won:'再玩一局',lost:'再玩一局'})[f.phase]??'进行中';
     $('pause').disabled=f.phase!=='playing'&&f.phase!=='paused';$('pause').textContent=f.phase==='paused'?'继续':'暂停';
-    frame=f;onFrame?.(f);clock();
+    frame=f;pendingFrame=null;onFrame?.(f);clock();
   }
   class DrawError extends Error {}
   function presentLive(f){
@@ -96,11 +101,22 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   function render(){presentLive(vm.frame(lane));}
   function freeze(e){fault=e instanceof DrawError?'render':'game';stop();$('notice').textContent='运行出错，保留最后画面：'+e.message;}
   function loop(now){
-    raf=null;
+    raf=null;inFrame=true;
     try{
-      const step=1000/60;debt+=last===null?0:Math.min(now-last,step*4);last=now;
-      if(debt>=step){let f;do{debt-=step;vm.tick(lane);f=vm.frame(lane);}while(debt>=step&&f.phase==='playing');presentLive(f);}else clock();
-    }catch(e){freeze(e);}
+      if(closed||fault||holding||document.hidden)return;
+      inputHost.flush(); // Sample batched devices before this turn's fixed ticks, not in a second rAF.
+      if(closed||fault||holding||document.hidden)return;
+      let f=pendingFrame??frame,shouldPresent=pendingFrame!==null;
+      if(f.phase==='playing'){
+        const step=1000/60;debt+=last===null?0:Math.min(now-last,step*4);last=now;
+        while(debt>=step&&f.phase==='playing'){
+          debt-=step;vm.tick(lane);f=vm.frame(lane);shouldPresent=true;
+        }
+      }
+      // Only ordinary live draws are coalesced; boot, editor and validated releases still
+      // present synchronously before reporting success. Paused input gets one display turn.
+      if(shouldPresent)presentLive(f);
+    }catch(e){freeze(e);}finally{inFrame=false;clock();}
   }
   function command(signal){
     if(closed)return;
@@ -110,14 +126,19 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
       if(fault==='render'&&(signal==='clear'||['clear','keyup','pointerup','pointercancel','lostpointercapture'].includes(signal?.type)))deferredInput.push(signal);
       return;
     }
-    try{vm.key(lane,typeof signal==='string'?signal:JSON.stringify(signal));render();}catch(e){freeze(e);}
+    try{
+      vm.key(lane,typeof signal==='string'?signal:JSON.stringify(signal));
+      const next=vm.frame(lane);checkFrame(active,next);
+      if(next.phase!==(pendingFrame??frame)?.phase){last=null;debt=0;}
+      pendingFrame=next;clock();
+    }catch(e){freeze(e);}
   }
   const releaseFeed=createReleaseFeed($('release-feed'));onClose(()=>releaseFeed.close());
-  const inputHost=createInputHost({board,command,captureKey:code=>frame?.captureKeys?.includes(code)??false,
+  const inputHost=createInputHost({board,command,captureKey:code=>(pendingFrame??frame)?.captureKeys?.includes(code)??false,
     primary:$('primary'),pause:$('pause'),reset:$('reset'),touchButtons},r=>{
       $('input-state').textContent=`${r.kind} · ${r.active?.slice(0,8)??'—'} · ${r.detail}`;
       if(r.kind==='applied'&&r.offered===r.active)releaseFeed.add(r.summary??'输入已更新');
-    });
+    },clock);
   onClose(()=>inputHost.close());
   const snapshot=f=>f&&({phase:f.phase,round:f.round,steps:f.steps,score:f.score,dataVersion:f.dataVersion??1});
   let receiptSequence=0;
