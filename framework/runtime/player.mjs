@@ -2,97 +2,256 @@ import {createSurface} from '/canvas.mjs';
 import {createListenerHost} from '/listener-host.mjs';
 import {createInputHost} from '/input-host.mjs';
 
-const bootstrap={stage:'boot.fetch',session:crypto.randomUUID()};
-
 const $=id=>document.getElementById(id);
 async function load(url){const r=await fetch(url);if(!r.ok)throw Error(`${url}: HTTP ${r.status}`);return r;}
-async function boot(attach){
+async function openSurface(board,dimension,renderer,browserRender,renderOffer){
+  if(dimension!=='2d'&&dimension!=='3d')throw Error(`未知游戏维度：${dimension}`);
+  if(browserRender){
+    if(renderer!=='three')throw Error('浏览器场景模块需要 Three.js');
+    const {createBrowserRenderHost}=await import('/browser-render-host.mjs');
+    return createBrowserRenderHost(board,{dimension,offer:renderOffer});
+  }
+  if(renderer==='three'){
+    const {createThreeSurface}=await import('/three-surface.mjs');
+    return createThreeSurface(board,{dimension});
+  }
+  if(renderer==='canvas2d'&&dimension==='2d')return createSurface(board);
+  throw Error(`不支持的渲染配置：${dimension} / ${renderer}`);
+}
+
+async function boot({attach,onFrame,browserRender=false,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close){
   const [wasm,first]=await Promise.all([load('/engine.wasm').then(r=>r.arrayBuffer()),load('/scene').then(r=>r.json())]);
   Object.assign(bootstrap,{stage:'boot.protocol',protocol:first?.protocol,bundle:first?.bundle});
   if(first?.protocol!==3)throw Error('需要场景协议 3，无法使用旧宿主');
   const {requireOffer,requireMigrationEngine,declaration,applyRelease}=await import('/migration-host.mjs');
-  requireOffer(first);bootstrap.stage='boot.engine';
-  const board=$('board'),canvas=createSurface(board),session=bootstrap.session;
+  requireOffer(first);bootstrap.stage='boot.graphics';
+  const original=$('board'),display=await openSurface(original,dimension,renderer,browserRender,first.render),session=bootstrap.session;
+  onClose(()=>display.close?.());
+  const board=display.board??original;
+  bootstrap.surface=display.surface;
+  bootstrap.stage='boot.engine';
   const engine=(source,options)=>window.createEngine(wasm,[{file:'game.mjs',source,plainGame:true}],options);
-  const vm=await engine(first.source);
-  try{requireMigrationEngine(vm);}catch(e){vm.close();throw e;}
+  // Cancellation can wake a prepared release after pagehide. Let its finally block abort
+  // the native transaction and free its painter before tearing down their QuickJS context.
+  let pending=Promise.resolve();
+  const vm=await engine(first.source);onClose(()=>{void pending.then(()=>vm.close());});
+  requireMigrationEngine(vm);
   bootstrap.stage='boot.scene';
   const lane=vm.open('game'),catalog=new Map([[first.hash,0]]);
+  bootstrap.mounts=vm.starts();
   let activeDeclaration=declaration(vm.frame(lane));
-  const owned=createListenerHost(board,command),reports=[];
+  const owned=createListenerHost(board,command),reports=[];onClose(()=>owned.close());
   let active=first,painter=vm.newPainter(first.paintSource),edition=1,seq=0,seen=first.bundle,frame;
-  let raf=null,last=null,debt=0,closed=false,fault=false;
+  onClose(()=>{void pending.then(()=>painter.close());});
+  let raf=null,last=null,debt=0,closed=false,fault=null,holding=false;
+  const deferredInput=[], latestReports={};
+  onClose(()=>{closed=true;stop();deferredInput.length=0;});
   const phases={ready:'待开始',playing:'进行中',paused:'已暂停',won:'已完成',lost:'已结束'};
-  function stage(p,offer,f){
+  function checkFrame(offer,f){
     if(!f||f.frameSchema!==offer.schema||!Object.hasOwn(phases,f.phase)||!Number.isFinite(f.score)||!Number.isInteger(f.round))
       throw Error('帧缺少约定的 schema、phase、score 或 round');
-    canvas.stage(p.draw(f,canvas.surface));
+  }
+  function stage(p,offer,f){
+    checkFrame(offer,f);display.stage(browserRender ? f : p.draw(f,display.surface));
   }
   function stop(){if(raf!==null)cancelAnimationFrame(raf);raf=last=null;debt=0;}
-  function clock(){if(closed||fault||document.hidden||frame?.phase!=='playing')stop();else if(raf===null)raf=requestAnimationFrame(loop);}
+  function clock(){if(closed||fault||holding||document.hidden||frame?.phase!=='playing')stop();else if(raf===null)raf=requestAnimationFrame(loop);}
+  function hold(){holding=true;stop();}
+  function resume(){
+    holding=false;
+    if(!closed&&!fault)for(const event of deferredInput.splice(0))command(event);
+    clock();
+  }
   const touchButtons=[...document.querySelectorAll('[data-hold]')];
-  function show(f){
+  function syncFrame(f){
     for(const b of touchButtons)b.classList.toggle('pressed',f.pressedControls?.includes(b.dataset.hold)??false);
-    canvas.present();$('score').textContent=f.score;$('phase').textContent=phases[f.phase];
+    $('score').textContent=f.score;$('phase').textContent=phases[f.phase];
     $('primary').disabled=f.phase==='playing';$('primary').textContent=({ready:'开始',paused:'继续',won:'再玩一局',lost:'再玩一局'})[f.phase]??'进行中';
     $('pause').disabled=f.phase!=='playing'&&f.phase!=='paused';$('pause').textContent=f.phase==='paused'?'继续':'暂停';
-    frame=f;clock();
+    frame=f;onFrame?.(f);clock();
   }
-  function render(){const f=vm.frame(lane);stage(painter,active,f);show(f);}
-  function freeze(e){fault=true;stop();$('notice').textContent='运行出错，保留最后画面：'+e.message;}
+  class DrawError extends Error {}
+  function presentLive(f){
+    checkFrame(active,f);
+    try{display.stage(browserRender?f:painter.draw(f,display.surface));display.present();}
+    catch(e){throw new DrawError(e.message,{cause:e});}
+    syncFrame(f);
+  }
+  function render(){presentLive(vm.frame(lane));}
+  function freeze(e){fault=e instanceof DrawError?'render':'game';stop();$('notice').textContent='运行出错，保留最后画面：'+e.message;}
   function loop(now){
     raf=null;
     try{
       const step=1000/60;debt+=last===null?0:Math.min(now-last,step*4);last=now;
-      if(debt>=step){let f;do{debt-=step;vm.tick(lane);f=vm.frame(lane);}while(debt>=step&&f.phase==='playing');stage(painter,active,f);show(f);}else clock();
+      if(debt>=step){let f;do{debt-=step;vm.tick(lane);f=vm.frame(lane);}while(debt>=step&&f.phase==='playing');presentLive(f);}else clock();
     }catch(e){freeze(e);}
   }
-  function command(signal){if(!closed&&!fault){try{vm.key(lane,typeof signal==='string'?signal:JSON.stringify(signal));render();}catch(e){freeze(e);}}}
+  function command(signal){
+    if(closed)return;
+    if(holding){deferredInput.push(signal);return;}
+    // Keep releases/blur received while drawing was broken, so keys cannot stick after a repair.
+    if(fault){
+      if(fault==='render'&&(signal==='clear'||['clear','keyup','pointerup','pointercancel','lostpointercapture'].includes(signal?.type)))deferredInput.push(signal);
+      return;
+    }
+    try{vm.key(lane,typeof signal==='string'?signal:JSON.stringify(signal));render();}catch(e){freeze(e);}
+  }
   const inputHost=createInputHost({board,command,captureKey:code=>frame?.captureKeys?.includes(code)??false,
     primary:$('primary'),pause:$('pause'),reset:$('reset'),touchButtons},r=>{$('input-state').textContent=`${r.kind} · ${r.active?.slice(0,8)??'—'} · ${r.detail}`;});
+  onClose(()=>inputHost.close());
   const snapshot=f=>f&&({phase:f.phase,round:f.round,steps:f.steps,score:f.score,dataVersion:f.dataVersion??1});
   let receiptSequence=0;
-  function receipt(offer,{kind,stage,detail,before,after,listenerDelta,migration}){
-    const r={session,receiptSequence:++receiptSequence,kind,stage,bundle:offer.bundle,appliedBundle:active.bundle,edition,revision:vm.revision(),mounts:vm.starts(),
-      sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),before:snapshot(before),after:snapshot(after),listenerDelta,migration,detail};
-    reports.push(r);if(reports.length>20)reports.shift();$('receipt').textContent=JSON.stringify(r,null,2);
-    $('notice').textContent=kind==='retained'?`更新失败 [${stage}]，保留第 ${edition} 版：${detail}`:
-      kind==='installed-error'?`第 ${edition} 版已安装但已暂停 [${stage}]：${detail}`:`第 ${edition} 版 · ${detail}`;
+  function receipt(offer,{kind,stage,detail,before,after,listenerDelta,migration,channel,renderHash,activeRenderHash}){
+    const r={session,receiptSequence:++receiptSequence,surface:display.surface,kind,stage,bundle:offer.bundle,appliedBundle:active.bundle,edition,revision:vm.revision(),mounts:vm.starts(),
+      sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),before:snapshot(before),after:snapshot(after),listenerDelta,migration,detail,
+      ...(browserRender?{activeRenderHash:activeRenderHash??display.inspect().hash}:{}),...(channel?{channel,renderHash}:{})};
+    const key=channel??'game';latestReports[key]=r;
+    reports.push(r);if(reports.length>20)reports.shift();
+    $('receipt').textContent=JSON.stringify(browserRender?{...r,byChannel:latestReports}:r,null,2);
+    const messages=Object.entries(latestReports).map(([name,item])=>{
+      const text=item.kind==='retained'?`更新失败 [${item.stage}]，保留第 ${item.edition} 版：${item.detail}`:
+        item.kind==='installed-error'?`第 ${item.edition} 版已安装但已暂停 [${item.stage}]：${item.detail}`:`第 ${item.edition} 版 · ${item.detail}`;
+      return browserRender?`${name==='render'?'画法':'玩法'} · ${text}`:text;
+    });
+    if(fault)messages.push('原局因运行错误暂停');
+    $('notice').textContent=messages.join(' ｜ ');
     void fetch('/receipt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(r)}).catch(()=>{});
   }
-  function apply(offer,turn){
-    if(closed||turn!==seq)return;
+  async function apply(offer,turn,renderOffer,signal){
+    const current=()=>!closed&&turn===seq;
+    if(!current())return;
     if(offer.bundle===active.bundle){
       receipt(offer,{kind:fault?'installed-error':'synced',stage:'sync',before:frame,after:frame,
         detail:fault?'源码已与当前版本同步，运行仍暂停':'源码已与当前局同步'});
       return;
     }
-    return applyRelease({offer,active,vm,lane,engine,owned,painter,catalog,activeDeclaration,isCurrent:()=>!closed&&turn===seq,
-      stageFrame:stage,present:show,freeze,
-      install(next,trial,decl){active=next;activeDeclaration=decl;edition++;fault=false;if(trial){painter.close();painter=trial;}},
-      report(r){if(r.kind==='retained'&&seq===turn){seen=null;r.before??=frame;r.after??=frame;}receipt(offer,r);}});
+    let graphics,result;
+    try{
+      await applyRelease({offer,active,vm,lane,engine,owned,painter,catalog,activeDeclaration,isCurrent:current,
+        prepareDisplay:browserRender?async()=>{
+          graphics=await display.candidate(renderOffer,signal);
+          if(current())hold();
+        }:undefined,
+        stageFrame:browserRender?(p,target,f)=>{checkFrame(target,f);return graphics.validate(f);}:stage,
+        present(f){
+          try{if(graphics)graphics.commit();else display.present();}
+          catch(e){throw new DrawError(e.message,{cause:e});}
+          syncFrame(f);
+        },freeze,
+        install(next,trial,decl){
+          active=next;activeDeclaration=decl;edition++;
+          if(trial){painter.close();painter=trial;}
+          fault=null;
+        },
+        report(r){
+          if(r.kind==='retained'){
+            if(!browserRender)display.abort?.();
+            if(current()){seen=null;r.before??=frame;r.after??=frame;}
+          }
+          result=r;receipt(offer,r);
+        }});
+      return result;
+    }finally{graphics?.close();}
   }
   render();const tx=owned.prepare(first.bindings);tx.commit();receipt(first,{kind:'boot',stage:'boot',detail:'场景已就绪',after:frame,listenerDelta:tx.delta});
-  let pending=Promise.resolve();
   const enqueue=fn=>{const result=pending.then(()=>{if(closed)throw Error('场景已关闭');return fn();});pending=result.catch(()=>{});return result;};
-  let detach;
-  try{
-    detach=attach?.({vm,lane,session,board,available:()=>!closed&&!fault,activeBundle:()=>active.bundle,
-      readFrame:()=>vm.frame(lane),preview(f){const trial=vm.newPainter(active.paintSource);try{stage(trial,active,f);}finally{trial.close();}},render,freeze,enqueue});
-    if(detach!==undefined&&typeof detach!=='function')throw Error('attach 必须同步登记，并返回清理函数或 undefined');
-  }catch(e){closed=true;stop();inputHost.close();owned.close();painter.close();vm.close();throw e;}
-  const stream=new EventSource('/host-events');
-  stream.onmessage=e=>{const offer=JSON.parse(e.data);if(offer.bundle===seen)return;seen=offer.bundle;const turn=++seq;void enqueue(()=>apply(offer,turn)).catch(e=>{if(!closed)freeze(e);});};
+  const detach=attach?.({vm,lane,session,board,available:()=>!closed&&!fault,activeBundle:()=>active.bundle,
+    readFrame:()=>vm.frame(lane),preview(f){
+      const trial=vm.newPainter(active.paintSource);
+      try{stage(trial,active,f);}finally{trial.close();display.abort?.();}
+    },render,freeze,enqueue});
+  if(detach!==undefined&&typeof detach!=='function')throw Error('attach 必须同步登记，并返回清理函数或 undefined');
+  if(detach)onClose(detach);
+  const stream=new EventSource('/host-events');onClose(()=>stream.close());
+  if(!browserRender){
+    stream.onmessage=e=>{const offer=JSON.parse(e.data);if(offer.bundle===seen)return;seen=offer.bundle;const turn=++seq;void enqueue(()=>apply(offer,turn)).catch(e=>{if(!closed)freeze(e);});};
+  }else{
+    let pendingPublication, retryPair=false;
+    onClose(()=>pendingPublication?.controller.abort());
+    async function swapRender(offer,signal){
+      const report=(r,f)=>receipt(active,{...r,channel:'render',renderHash:offer.hash,before:f,after:f});
+      if(!offer.error&&offer.hash===display.inspect().hash&&fault!=='render'){
+        report({kind:'synced',stage:'render.synced',detail:'当前浏览器画法已同步'},frame);return;
+      }
+      let graphics,f,installed=false,stage='render.prepare';
+      try{
+        graphics=await display.candidate(offer,signal);stage='render.preflight';
+        await graphics.validate(vm.frame(lane));signal.throwIfAborted();
+        // Stop only for the final sample. No VM ticks, input or editor writes can invalidate
+        // the exact bitmap while the WebGPU validation scopes are settling.
+        hold();f=vm.frame(lane);await graphics.validate(f);signal.throwIfAborted();
+        graphics.commit();installed=true;
+        if(fault==='render')fault=null;
+        syncFrame(f);report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);
+      }catch(e){
+        if(!signal.aborted){
+          if(installed)freeze(e);
+          report({kind:installed?'installed-error':'retained',stage,detail:String(e.message??e)},f??frame);
+        }
+      }finally{graphics?.close();}
+    }
+    stream.addEventListener('publication',e=>{
+      const {scene,render,changed}=JSON.parse(e.data);
+      // Carry unfinished work across rapid saves. A rejected pair stays paired for its
+      // correction; a standalone rejection must not block the other channel's next offer.
+      const work={scene:changed.scene||retryPair||!!pendingPublication?.scene,
+        render:changed.render||retryPair||!!pendingPublication?.render,controller:new AbortController()};
+      pendingPublication?.controller.abort();pendingPublication=work;
+      const turn=++seq,signal=work.controller.signal;
+      void enqueue(async()=>{
+        if(signal.aborted)return;
+        try{
+          if(work.scene&&scene.bundle!==active.bundle){
+            const paired=work.render&&(render.hash!==display.inspect().hash||!!render.error);
+            const target=paired?render:{hash:display.inspect().hash};
+            const result=await apply(scene,turn,target,signal);
+            if(!result||signal.aborted)return;
+            retryPair=paired&&result.kind==='retained';
+            if(paired){
+              const accepted=display.inspect().hash===render.hash&&!render.error;
+              receipt(scene,{...result,channel:'render',renderHash:render.hash,
+                kind:accepted?'paint':result.kind,stage:accepted?'render.applied':result.stage,
+                detail:accepted?'已随玩法切换浏览器画法':result.detail});
+            }else if(work.render){await swapRender(render,signal);}
+          }else{
+            retryPair=false;
+            if(work.scene&&latestReports.game?.bundle!==scene.bundle)await apply(scene,turn);
+            if(work.render)await swapRender(render,signal);
+          }
+        }finally{
+          if(pendingPublication===work)pendingPublication=null;
+          resume();
+        }
+      }).catch(e=>{if(!closed&&!signal.aborted)freeze(e);});
+    });
+  }
   stream.addEventListener('input',e=>void inputHost.update(JSON.parse(e.data)));
   stream.onopen=()=>{$('network').textContent='热更新已连接';};stream.onerror=()=>{$('network').textContent='重连中 · 可继续玩';};
-  document.addEventListener('visibilitychange',clock);
-  window.gameLab={inspect:()=>({frame:vm.frame(lane),input:inputHost.inspect(),edition,bundle:active.bundle,revision:vm.revision(),mounts:vm.starts(),
-    sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),reports:structuredClone(reports)})};
-  window.addEventListener('pagehide',e=>{if(!e.persisted){closed=true;stop();stream.close();
-    try{detach?.();}finally{inputHost.close();owned.close();document.removeEventListener('visibilitychange',clock);painter.close();vm.close();}}});
+  document.addEventListener('visibilitychange',clock);onClose(()=>document.removeEventListener('visibilitychange',clock));
+  window.gameLab={inspect:()=>({frame:vm.frame(lane),surface:display.surface,input:inputHost.inspect(),...(browserRender?{render:display.inspect()}:{}),edition,bundle:active.bundle,revision:vm.revision(),mounts:vm.starts(),
+    sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),fault,latestReports:structuredClone(latestReports),reports:structuredClone(reports)})};
+  onClose(()=>{delete window.gameLab;});
+  const leave=e=>{if(!e.persisted){closed=true;close();}};
+  window.addEventListener('pagehide',leave);onClose(()=>window.removeEventListener('pagehide',leave));
 }
-export function startPlayer({attach}={}){return boot(attach).catch(e=>{
-  const r={...bootstrap,kind:'boot-error',appliedBundle:null,detail:e.message};
-  $('notice').textContent=`启动失败 [${r.stage}]：${r.detail}`;$('network').textContent='未启动';$('receipt').textContent=JSON.stringify(r,null,2);
-  if(r.protocol===3)void fetch('/receipt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(r)}).catch(()=>{});
-});}
+export async function startPlayer(options={}){
+  // All acquired resources, including a GPU device created before the VM, belong to this page.
+  const bootstrap={stage:'boot.fetch',session:crypto.randomUUID(),mounts:0};
+  const disposers=[];
+  function close(){
+    for(const dispose of disposers.splice(0).reverse()){
+      try{dispose();}catch(error){console.error('场景资源释放失败',error);}
+    }
+  }
+  try{await boot(options,bootstrap,dispose=>disposers.push(dispose),close);}catch(e){
+    close();
+    const r={...bootstrap,kind:'boot-error',appliedBundle:null,detail:e.message};
+    if(r.stage==='boot.graphics'){
+      const stage=$('board')?.closest('.stage');if(stage)stage.hidden=true;
+      $('input-state').hidden=true;
+    }
+    for(const button of document.querySelectorAll('#primary,#pause,#reset,[data-hold]'))button.disabled=true;
+    $('notice').textContent=`启动失败 [${r.stage}]：${r.detail}`;$('network').textContent='未启动';$('receipt').textContent=JSON.stringify(r,null,2);
+    if(r.protocol===3)void fetch('/receipt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(r)}).catch(()=>{});
+  }
+}

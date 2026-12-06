@@ -71,11 +71,10 @@ export function planMigration(shadow,offer,active,before,targetFrame){
   return {rows:[{points:null,shield:null,statePatch}],migration};
 }
 
-// A single-lane release, shared by generated hosts. open(engine) is the only await. Preparing
-// the listener delta, capturing the old frame, projecting the patched view, staging paint, and
-// committing must run in one JS turn. Never infer a candidate view from the old frame.
+// Browser modules validate GPU submissions asynchronously. Their caller holds the lane from
+// capture through commit. Command painters still stage and commit in one synchronous turn.
 export async function applyRelease({offer,active,vm,lane,engine,owned,painter,catalog,isCurrent,
-  activeDeclaration,stageFrame,install,present,report,freeze}){
+  activeDeclaration,prepareDisplay,stageFrame,install,present,report,freeze}){
   if(!isCurrent()||offer.bundle===active.bundle)return;
   let stage='offer',shadow,trial,tx,prepared=false,installed=false,before,next,migration,kind='direct';
   try{
@@ -87,6 +86,9 @@ export async function applyRelease({offer,active,vm,lane,engine,owned,painter,ca
       stage='shadow.open';shadow=await engine(offer.source,{shadow:true});if(!isCurrent())return;
       if(shadow.shadowBudgeted!==true)throw Error('影子引擎缺少候选执行预算');
       probe=shadow.open('probe');targetFrame=shadow.frame(probe);targetDecl=declaration(targetFrame);
+    }
+    if(prepareDisplay){
+      stage='preflight.renderer';await prepareDisplay();if(!isCurrent())return;
     }
     stage='capture';before=vm.frame(lane);sameDeclaration(before,activeDeclaration);
     const rev=vm.revision();next=before;
@@ -102,21 +104,29 @@ export async function applyRelease({offer,active,vm,lane,engine,owned,painter,ca
     }else if(paintChanged)kind='paint';
     if(gameChanged||paintChanged){stage='preflight.renderer';trial=vm.newPainter(offer.paintSource);}
     if(gameChanged){
-      stage='preflight.sample';stageFrame(trial,offer,targetFrame);
+      stage='preflight.sample';const initialDraw=stageFrame(trial,offer,targetFrame);
+      if(initialDraw){await initialDraw;if(!isCurrent())return;}
       shadow.key(probe,'toggle');shadow.tick(probe);const sample=shadow.frame(probe);
-      sameDeclaration(sample,targetDecl);stageFrame(trial,offer,sample);
+      sameDeclaration(sample,targetDecl);const sampleDraw=stageFrame(trial,offer,sample);
+      if(sampleDraw){await sampleDraw;if(!isCurrent())return;}
       stage='preflight.project';next=shadow.projectView(probe,vm.preparedViewData(lane));sameDeclaration(next,targetDecl);
     }
-    stage='preflight.paint';stageFrame(trial??painter,offer,next);
+    stage='preflight.paint';const projectedDraw=stageFrame(trial??painter,offer,next);
+    if(projectedDraw){await projectedDraw;if(!isCurrent())return;}
     stage='commit.native';if(prepared){vm.commit(rev);prepared=false;}
     // From this point on there is no rollback: even a listener/presentation failure must not say retained.
     installed=true;stage='commit.install';install(offer,trial,targetDecl??activeDeclaration);trial=null;
     stage='commit.listeners';tx.commit();stage='present';present(next);
     report({kind,stage:'applied',detail,before,after:next,listenerDelta:tx.delta,migration});
   }catch(e){
-    if(prepared)vm.abort();
-    if(installed)freeze(e);else tx?.abort();
+    if(!isCurrent()&&!installed)return;
+    if(prepared){vm.abort();prepared=false;}
+    if(installed)freeze(e);
     report({kind:installed?'installed-error':'retained',stage,detail:String(e?.message??e),before,
       after:installed?next:before,listenerDelta:installed?tx?.delta:null,migration});
-  }finally{trial?.close();shadow?.close();}
+  }finally{
+    if(prepared)vm.abort();
+    if(!installed)tx?.abort();
+    trial?.close();shadow?.close();
+  }
 }

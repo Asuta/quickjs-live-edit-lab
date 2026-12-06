@@ -2,6 +2,8 @@
 
 这是一个独立的 QuickJS/WASM 项目。起步场景只有一个可移动方块，没有关卡、收集物或胜负规则。可以直接改成自己的游戏。
 
+本项目的维度为 `__GAME_DIMENSION__`，渲染器为 `__GAME_RENDERER__`。启动回执的 `surface.backend` 显示本次实际使用的接口。
+
 ## 启动和第一次热更新
 
 需要 Node.js 22+，在本目录执行 `npm ci`、`npm start`。打开终端打印的 `GAME_URL`。默认只监听本机 4391 端口，也可设置 `PORT=0` 自动选择空闲端口。项目自带预编译引擎，不需要 Zig 或母仓库。
@@ -15,7 +17,7 @@
 | 文件 | 职责 |
 | --- | --- |
 | `game.mjs` | QuickJS 玩法工厂；`bindings()` 配键，`input/tick/view` 接收事件、步进并返回 JSON 帧。改键位和玩法一起发布。 |
-| `renderer.mjs` | 根据帧生成有边界的 Canvas 命令，`frameSchema` 必须和玩法一致。 |
+| `renderer.mjs` | 根据帧生成当前渲染器的绘制指令，`frameSchema` 必须和玩法一致。 |
 | `input.mjs` | 浏览器设备适配器，仅收集事实。独立热换，失败保留原监听；普通改键无需改它。 |
 | `listeners.json` | 可选画布监听，默认 `[]`。需要它时避免与自己的键位同时认领同一事件。 |
 | `migration.mjs` | 旧→新数据版本的业务策略，不负责重开。 |
@@ -27,6 +29,28 @@
 **视图和事务**：薄模板的 `startGame` 返回 `{tick,input,view,body,collisionBody}`，`view()` 包含 `frameSchema`、`phase`、`round`、`score`，其余由游戏与画法约定。多文件升级时，可在项目根创建空文件 `.scene-hold`，改完一起保存后移除。输入设备模块是独立版本，键位映射则属于场景版本。修改 HTML、CSS、页面宿主或引擎后需要刷新，不是同局热换。
 
 候选玩法会先在单独的 QuickJS 实例中开局、试走和读帧。预检超出执行预算会给出 `retained`。把视图需要的局内数据（例如本局最高分）保存在 `startGame` 捕获的 `state` 中；如果 `view()` 或它调用的函数读取未纳入投影的可变全局值，框架会拒绝该次投影并保留当前局。
+
+## Three.js 项目的画法
+
+选择 `three` 的项目在开局前初始化 WebGPU 或 WebGL 2。两者均不可用时，页面会显示设备要求，回执为 `boot-error / boot.graphics`。Three.js 模块随项目的 npm 依赖安装，由本机开发服务器提供。
+
+画法的 `draw(frame, surface)` 返回一组指令。第一条设置背景，第二条设置相机，之后每条 `mesh` 描述一个可见对象。以下是一个可以放进 `draw` 的示例：
+
+```js
+return [
+  ['fill', '#102539'],
+  ['camera', [0, 0, 8], [0, 0, 0], surface.dimension === '3d' ? 50 : 8],
+  ['mesh', 'player', 'box', '#71e4d6', [0, 0, 0], [0, 0, 0], [1, 1, 1]],
+];
+```
+
+相机的两个向量依次为世界坐标中的机位和注视点。最后一项在 3D 下是透视相机的垂直视场角（度），在 2D 下是正交相机的可见高度（世界单位）。网格依次填写稳定 ID、内置模型名（`box`、`plane` 或 `sphere`）、十六进制颜色、位置、欧拉旋转角（弧度）与缩放。每帧列出所有可见网格；同一对象沿用相同 ID。宿主管理模型和材质。要体验画面热更，可在游戏暂停时修改方块颜色并保存；出现未知模型名时，页面应显示 `retained / preflight.paint` 并保留原画面。
+
+## 原生浏览器画法
+
+本项目的画法模式为 `__GAME_PAINT__`。`browser` 模式在 `render-scene.mjs` 导出 `createScene({THREE, renderer, surface, resources, signal})`，返回 `{scene, camera, update(frame)}`。可在工厂中直接定义光源、雾或材质，用 `resources.own()` 登记待释放的几何体、材质与纹理。`update` 按当前玩法帧同步绘制，可重复执行。同局保存后查看 `channel: render` 和 `stage: render.applied`；失败时 `activeRenderHash` 仍指向旧模块。`renderer.mjs` 在此模式只声明玩法帧格式。原生画法在浏览器主线程运行，仅用于受信任的项目代码。
+
+一起修改 `view()` 和读取该帧的浏览器画法时，用 `.scene-hold` 把两个文件作为一批保存。候选画法会在独立实例中校验新开局、试走以及当前局投影帧，再提交并呈现经过 GPU 校验的画面。页面回执的 `byChannel.game` 和 `byChannel.render` 分别显示两条通道的最近结果。若绘制在运行中抛错，保存修好的画法后即可继续原局。
 
 ## 数据版本和失败保留
 
