@@ -24,10 +24,36 @@ function npm(cwd, ...args) {
   if (result.error) throw result.error;
   assert.equal(result.status, 0, `npm ${args.join(' ')}`);
 }
+// Opt in only in this disposable game. The broker, queue, VM, adapter and renderer
+// below are the same entry points a project uses for a real one-shot edit.
+async function wireEditor() {
+  const serverFile=path.join(project,'server.mjs'), mainFile=path.join(project,'main.mjs');
+  const [serverSource,entry,game]=await Promise.all([serverFile,mainFile,gameFile].map(file=>readFile(file,'utf8')));
+  const editServer="import {createEditBroker,sceneEditFiles} from './runtime/adapters/scene-edit/server.mjs';\n"+
+    serverSource.replace('staticFiles:{','editor:createEditBroker(),staticFiles:{...sceneEditFiles,');
+  const editEntry=`import {attachEditor} from '/adapters/scene-edit/client.mjs';
+    import {createSceneModel} from '/adapters/scene-edit/model.mjs';
+    function attach(host){
+      const model=createSceneModel({builtins:{player:{fields:['x'],validate(row){
+        if(!Number.isInteger(row.x)||row.x<12||row.x>628)throw Error('invalid x');
+      }}}});
+      const channel=attachEditor({...host,adapter:{model,
+        describe(f){return {round:f.round,epoch:f.editEpoch,scene:{serial:0,types:[],objects:[{id:'p',type:'player',x:f.player.x}]}};},
+        project(f,batch){const x=batch.draft.objects[0].x;return {write:x,projected:{...f,player:{...f.player,x},editEpoch:f.editEpoch+1}};},
+        commit(x){host.vm.key(host.lane,'edit-x:'+x);}
+      }});
+      return ()=>channel.close();
+    }\n`+entry.replace('startPlayer({','startPlayer({attach,');
+  const editGame=game.replace('sources:{}','sources:{},editEpoch:0')
+    .replace('const s=state;', "const s=state; if(signal.startsWith('edit-x:')){body[0].x=Number(signal.slice(7));s.editEpoch++;return;}")
+    .replace('phase:state.phase,round:', 'editEpoch:state.editEpoch,phase:state.phase,round:');
+  await Promise.all([[serverFile,editServer],[mainFile,editEntry],[gameFile,editGame]].map(([file,source])=>writeFile(file,source)));
+}
 async function start() {
   npm(root, 'run', 'create:game', '--', project, '--dimension', '3d');
   npm(project, 'ci', '--no-audit', '--no-fund');
   assert.equal(JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8')).scripts.start, 'node server.mjs');
+  await wireEditor();
   server = spawn(process.execPath, ['server.mjs'], {cwd:project, env:{...env, PORT:'0'}, stdio:['ignore','pipe','pipe']});
   url = await new Promise((resolve, reject) => {
     let log = ''; const timeout = setTimeout(() => reject(Error(`server start timeout: ${log}`)), 15000);
@@ -352,6 +378,147 @@ async function reviewReleases(lane) {
   console.log('PASS final WebGPU validation rollback on real invalid submission; render-only commit does not clear gameplay faults');
 }
 
+async function submitEdit(lane,generation,kind,x,baseline) {
+  const headers={'Content-Type':'application/json','X-Scene-Edit':'1'};
+  const q={id:crypto.randomUUID(),generation,session:lane.session,kind,round:baseline.frame.round,
+    bundle:baseline.bundle,expectEpoch:baseline.frame.editEpoch,
+    ops:[{op:'set',id:'p',expect:{x:baseline.frame.player.x},fields:{x}}]};
+  const sent=await fetch(new URL('/edit/request',url),{method:'POST',headers,body:JSON.stringify(q)});
+  const accepted=await sent.json();assert.equal(sent.status,202,JSON.stringify(accepted));
+  return {result:new URL('/edit/result?generation='+generation+'&id='+q.id,url),expires:accepted.expires};
+}
+async function editResult(result,deadline=Date.now()+30000) {
+  const headers={'Content-Type':'application/json','X-Scene-Edit':'1'};
+  while(Date.now()<deadline){
+    const response=await fetch(result,{headers});assert.equal(response.status,200);
+    const record=await response.json();if(record.receipt)return record.receipt;
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  assert.fail(`missing editor receipt for ${result}`);
+}
+async function editRequest(lane,generation,kind,x,baseline) {
+  return editResult((await submitEdit(lane,generation,kind,x,baseline)).result);
+}
+async function armEditorBarrier(page){
+  await page.evaluate(()=>{window.renderGate.blockEditorPreview=true;window.renderGate.editorReady=null;});
+}
+async function releaseEditorBarrier(page){
+  await page.evaluate(()=>{window.renderGate.blockEditorPreview=false;window.renderGate.editorReady?.();window.renderGate.editorReady=null;});
+}
+async function verifyEditor(lanes) {
+  const source=fixture({prepare:`
+    if(globalThis.renderGate.blockEditorPreview){
+      globalThis.renderGate.blockEditorPreview=false; // Only the first candidate waits; ignore abort on purpose.
+      globalThis.renderGate.blockedId=surface.contextId;
+      await new Promise(resolve=>{globalThis.renderGate.editorReady=resolve;});
+    }`,update:`
+    camera.position.x=(camera.position.x+frame.player.x/100)/2;
+    trace.cameraX=camera.position.x; trace.x=frame.player.x;
+    if(frame.player.x===320){
+      globalThis.renderGate.editSamples.push({phase:frame.phase,context:surface.contextId});
+      if(frame.phase==='paused')throw Error('paused editor projection rejected');
+    }
+    if(frame.player.x===500)throw Error('rejected editor coordinate');`});
+  await release(lanes,source,'paint','render.applied');
+  const {generation}=await fetch(new URL('/edit/sessions',url),{headers:{'X-Scene-Edit':'1'}}).then(r=>r.json());
+  for (const lane of lanes) {
+    const {page}=lane,base=await inspect(page),activeTrace=await instance(page,base),board=await pixels(page);
+    for (const [kind,x,status] of [['preview',250,'previewed'],['preview',500,'retained'],['apply',500,'retained']]) {
+      const result=await editRequest(lane,generation,kind,x,base);
+      assert.equal(result.status,status,JSON.stringify(result));
+      if(status==='retained')assert.match(result.reason,/rejected editor coordinate/);
+      const trial=await page.evaluate(id=>window.renderGate.traces[id],hash(source));
+      assert.equal(trial.x,x);assert.equal(trial.disposed,1);assert.equal(trial.geometryDisposed,1);
+      assert.deepEqual(await instance(page,base),activeTrace,'preview advanced the active camera or called its update()');
+      assert.deepEqual(await inspect(page),base,'preview changed the live game, render instance or receipts');
+      assert.deepEqual(await pixels(page),board,'preview presented its private bitmap');
+    }
+    const applied=await editRequest(lane,generation,'apply',250,base);
+    assert.equal(applied.status,'applied',JSON.stringify(applied));assert.equal(applied.changes[0].after.x,250);
+    const state=await inspect(page),trace=await instance(page,state);
+    assert.equal(state.frame.player.x,250);assert.equal(state.frame.editEpoch,base.frame.editEpoch+1);
+    assert.deepEqual(state.render,base.render);assert.equal(trace.updates,activeTrace.updates+1);assert.equal(trace.x,250);
+    assert.notEqual(trace.cameraX,activeTrace.cameraX);assert.equal(state.mounts,1);
+    lane.baseline=state;
+  }
+  const lane=lanes.find(item=>item.backend==='webgpu'),{page}=lane;
+  // Disable new WebGPU allocations, not the already acquired device. The edit must
+  // reject instead of validating against an available WebGL2 fallback.
+  const prior=await inspect(page);
+  await page.evaluate(()=>Object.defineProperty(navigator,'gpu',{value:undefined,configurable:true}));
+  try{
+    const wrongBackend=await editRequest(lane,generation,'apply',310,prior);
+    assert.equal(wrongBackend.status,'retained',JSON.stringify(wrongBackend));assert.match(wrongBackend.reason,/活动后端 webgpu/);
+    assert.deepEqual(await inspect(page),prior);
+  }finally{await page.evaluate(()=>{delete navigator.gpu;});}
+  // A hung factory must free the serialized queue at broker expiry even without a new publication.
+  await armEditorBarrier(page);
+  try{
+    const pending=await submitEdit(lane,generation,'apply',300,prior);
+    await wait(page,()=>typeof window.renderGate.editorReady==='function');
+    const expired=await editResult(pending.result,pending.expires+3500);
+    assert.equal(expired.status,'retained');assert.equal(expired.reason,'现场编辑指令已过期');
+    const next=await editRequest(lane,generation,'preview',300,prior);
+    assert.equal(next.status,'previewed',JSON.stringify(next));assert.deepEqual(await inspect(page),prior);
+    assert.equal(await page.evaluate(()=>window.renderGate.instances[window.renderGate.blockedId].geometryDisposed),1);
+  }finally{await releaseEditorBarrier(page);}
+  await page.evaluate(()=>{window.renderGate.editSamples=[];});
+  await page.keyboard.press('Escape');await wait(page,()=>window.gameLab.inspect().frame.phase==='playing');
+  const playing=await inspect(page);await armEditorBarrier(page);
+  try{
+    const pending=await submitEdit(lane,generation,'apply',320,playing);
+    await wait(page,()=>typeof window.renderGate.editorReady==='function');
+    await page.keyboard.press('Escape');await wait(page,()=>window.gameLab.inspect().frame.phase==='paused');
+    const paused=await inspect(page),activeTrace=await instance(page,paused),board=await pixels(page);
+    assert.equal(paused.frame.round,playing.frame.round);assert.equal(paused.frame.editEpoch,playing.frame.editEpoch);
+    await releaseEditorBarrier(page);
+    const rejected=await editResult(pending.result);assert.equal(rejected.status,'retained',JSON.stringify(rejected));
+    assert.match(rejected.reason,/paused editor projection rejected/);
+    const samples=await page.evaluate(()=>window.renderGate.editSamples);
+    assert.deepEqual(samples.map(s=>s.phase),['playing','paused'],'validate the final projected phase, not just the initial frame');
+    for(const sample of samples)assert.notEqual(sample.context,paused.render.contextId,'live Three scene saw speculative frame');
+    assert.deepEqual(await inspect(page),paused);assert.deepEqual(await instance(page,paused),activeTrace);assert.deepEqual(await pixels(page),board);
+    lane.baseline=paused;
+  }finally{await releaseEditorBarrier(page);}
+  const base=await inspect(page),activeTrace=await instance(page,base);
+  await page.evaluate(()=>{
+    window.renderGate.editorPublications=[];
+    const stream=window.renderGate.editorStream=new EventSource('/host-events');
+    stream.addEventListener('publication',e=>window.renderGate.editorPublications.push(JSON.parse(e.data)));
+  });
+  const winner=fixture({fog:true,update:`
+    camera.position.x=(camera.position.x+frame.player.x/100)/2;
+    trace.cameraX=camera.position.x;trace.x=frame.player.x;`}),winnerHash=hash(winner);
+  await armEditorBarrier(page);
+  try{
+    const pending=await submitEdit(lane,generation,'apply',300,base);
+    await wait(page,()=>typeof window.renderGate.editorReady==='function');
+    await publish(winner);
+    await wait(page,id=>window.renderGate.editorPublications.some(event=>event.render.hash===id),winnerHash);
+    // A command timeout must not count as publication cancellation. Require the replacement
+    // and edit receipt before broker expiry, while the obsolete factory is still blocked.
+    const deadline=Math.min(Date.now()+6000,pending.expires-1);
+    assert.ok(deadline>Date.now(),'publication arrived after edit expiry');
+    await page.waitForFunction(id=>window.gameLab.inspect().render.hash===id,winnerHash,{polling:50,timeout:Math.max(1,deadline-Date.now())});
+    const stale=await editResult(pending.result,deadline);assert.equal(stale.status,'retained',JSON.stringify(stale));
+    assert.equal(stale.reason,'新发布已取代现场预检','receipt must identify the incoming release, not command expiry');
+    assert.ok(Date.now()<deadline,'publication failed to preempt editor before its deadline');
+    const loser=await page.evaluate(()=>window.renderGate.instances[window.renderGate.blockedId]);
+    assert.equal(loser.updates,0);assert.equal(loser.geometryDisposed,1,'release must abort private resource scope without factory cooperation');
+    const after=await inspect(page);await verifyLane(lane,after,after.latestReports.render);
+    assert.equal(after.latestReports.render.stage,'render.applied');assert.equal(after.latestReports.render.renderHash,winnerHash);
+    const stillOld=await instance(page,base);
+    for(const key of ['updates','cameraX','x'])assert.equal(stillOld[key],activeTrace[key],`pending work changed active camera ${key}`);
+    assert.equal(stillOld.disposed,1);assert.equal(stillOld.geometryDisposed,1);lane.baseline=after;
+  }finally{
+    await releaseEditorBarrier(page); // let the aborted factory return its disposable instance
+    await page.evaluate(()=>window.renderGate.editorStream.close());
+  }
+  await wait(page,()=>window.renderGate.instances[window.renderGate.blockedId]?.disposed===1);
+  console.log('PASS WebGPU editor: changed phase rejected on final private projection; incoming release cancels non-cooperative candidate and applies before edit expiry');
+  console.log('PASS editor on WebGPU and WebGL2: private preview success/rejection disposed, active camera, pixels and VM preserved; apply moved player once');
+}
+
 async function run() {
   await start(); const starter = await readFile(moduleFile, 'utf8'); await verifyPublished(starter);
   // Playwright's full bundled Chromium supports the GPU lane on Windows; its headless shell
@@ -360,6 +527,7 @@ async function run() {
     args:['--enable-unsafe-webgpu','--enable-unsafe-swiftshader']});
   console.log(`Chrome ${browser.version()}`);
   const lanes = []; for (const backend of ['webgpu','webgl2']) lanes.push(await open(backend, starter));
+  await verifyEditor(lanes);
   const screenshots = () => Promise.all(lanes.map(({page}) => pixels(page)));
   const clear = fixture(), fog = fixture({fog:true});
   await release(lanes, clear, 'paint', 'render.applied'); const white = await screenshots();

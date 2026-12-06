@@ -20,6 +20,83 @@ assert.equal(execute({...q,kind:'apply',ops:[...q.ops,{op:'set',id:'gain',fields
 assert.equal(execute({...q,kind:'apply',expires:0}).status,'retained');
 const applied=execute({...q,kind:'apply',expectEpoch:preview.epoch,ops:preview.ops});assert.equal(applied.status,'applied');assert.equal(applied.changes[0].after.value,30);
 assert.equal(execute({...q,kind:'apply',expectEpoch:preview.epoch}).status,'retained');assert.equal(commits,1);
+// Test write independently of projected: a valid frame cannot authorize opaque write data.
+let getterReads=0;
+const accessor={get value(){getterReads++;return 30;}};
+for(const [plan,valid] of [[{v:new Map([['x',30]])},false],[[new ArrayBuffer(4)],false],
+  [{v:new Date(0)},false],[{v:accessor},false],[null,true],[false,true],[30,true],['30',true],
+  [[30,{v:null}],true],[{v:[true,'30']},true]]){
+  const doc={round:1,epoch:3,value:20};let writes=0;
+  const run=createExecutor({...options,readFrame:()=>({...doc}),adapter:{...adapter,
+    project(f,batch){return {...adapter.project(f,batch),write:plan};},
+    commit(write){writes++;assert.deepEqual(write,plan);doc.value=30;doc.epoch++;}}});
+  const result=run({...q,kind:'apply'});assert.equal(result.status,valid?'applied':'retained',JSON.stringify(result));
+  assert.equal(writes,valid?1:0);assert.equal(doc.value,valid?30:20);assert.equal(doc.epoch,valid?4:3);
+}
+assert.equal(getterReads,0,'validating an accessor must not invoke user code');
+// Drive the asynchronous boundary explicitly. A paused edit can become stale even
+// without an editEpoch change (e.g. ordinary gameplay changed a conditional field).
+async function duringPreview(change,expected,{kind='apply',op=q.ops[0],expectReason}={}) {
+  const doc={round:1,epoch:3,value:20,step:0,writable:true,bundle};
+  const barrier=Promise.withResolvers(),controller=new AbortController();
+  let writes=0,frozen=false;
+  const run=createExecutor({...options,readFrame:()=>structuredClone(doc),available:()=>doc.writable,
+    activeBundle:()=>doc.bundle,preview:async()=>barrier.promise,hold:()=>()=>{},freeze:()=>{frozen=true;},
+    adapter:{...adapter,project(f,batch,snapshot){
+      assert(!f.blocked,'cannot edit in current phase');
+      return adapter.project(f,batch,snapshot);
+    },commit(write){doc.value=write.value;doc.epoch++;writes++;}}});
+  const request={...q,expires:Date.now()+12000,kind,ops:[op]};
+  const pending=run(request,controller.signal);
+  assert.equal(writes,0);
+  change(doc,controller,request);
+  barrier.resolve();
+  const result=await pending;assert.equal(result.status,expected,JSON.stringify(result));
+  if(expectReason)assert.match(result.reason,expectReason);
+  assert.equal(writes,expected==='applied'?1:0);assert.equal(frozen,false);
+  if(writes){assert.equal(doc.value,30);assert.equal(doc.step,1);}
+}
+await duringPreview(doc=>doc.step++,'applied');
+await duringPreview(doc=>doc.round++,'retained');
+await duringPreview(doc=>doc.epoch++,'retained');
+await duringPreview(doc=>doc.bundle='fedcba9876543210','retained');
+await duringPreview(doc=>doc.writable=false,'retained');
+await duringPreview(doc=>doc.value++,'retained',{kind:'preview',expectReason:/前提/});
+await duringPreview(doc=>doc.value++,'retained',{op:{op:'set',id:'gain',fields:{value:30}}});
+await duringPreview(doc=>doc.blocked=true,'retained',{expectReason:/current phase/});
+await duringPreview((doc,controller)=>controller.abort(Error('closed')),'retained',{expectReason:/closed/});
+await duringPreview((_doc,_controller,request)=>{request.expires=0;},'retained',{expectReason:/过期/});
+// Same write and epoch, but a different projected frame. The first preview is unlocked;
+// the final one must sample the paused frame and keep the lock through commit/readback.
+for(const rejectPaused of [true,false]){
+  const doc={round:1,epoch:3,value:20,phase:'playing',step:0},calls=[];
+  const first=Promise.withResolvers(),enteredFinal=Promise.withResolvers(),final=Promise.withResolvers();
+  let held=false,writes=0;
+  const tick=()=>{if(!held)doc.step++;};
+  const run=createExecutor({...options,readFrame:()=>({...doc}),
+    hold(){calls.push('hold');held=true;return ()=>{calls.push('release');held=false;};},
+    preview(f){
+      calls.push(`preview:${f.pose}:${held}`);
+      if(f.pose==='moving')return first.promise;
+      assert.equal(f.pose,'still');assert.equal(f.step,1);
+      if(rejectPaused)throw Error('paused projection rejected'); // synchronous final validator
+      enteredFinal.resolve();return final.promise;
+    },adapter:{...adapter,project(f,batch){const next=adapter.project(f,batch);
+      next.projected.pose=f.phase==='paused'?'still':'moving';return next;
+    },commit(write){writes++;calls.push(`commit:${held}`);doc.value=write.value;doc.epoch++;}},
+    render(){calls.push(`render:${held}`);}});
+  const pending=run({...q,kind:'apply'});assert.deepEqual(calls,['preview:moving:false']);
+  tick();doc.phase='paused';first.resolve();
+  if(!rejectPaused){
+    assert.equal(await Promise.race([enteredFinal.promise.then(()=>true),pending.then(()=>false)]),true,'missing final preview');
+    tick();assert.equal(doc.step,1,'frame advanced during final preview');assert.equal(writes,0);final.resolve();
+  }
+  const result=await pending;assert.equal(result.status,rejectPaused?'retained':'applied',JSON.stringify(result));
+  if(rejectPaused)assert.match(result.reason,/paused projection rejected/);
+  assert.deepEqual(calls,['preview:moving:false','hold','preview:still:true',...(rejectPaused?[]:['commit:true','render:true']),'release']);
+  assert.equal(writes,rejectPaused?0:1);assert.deepEqual(doc,{round:1,epoch:rejectPaused?3:4,value:rejectPaused?20:30,phase:'paused',step:1});
+  tick();assert.equal(doc.step,2,'did not release the frame');
+}
 // The declarative grammar is independent of this dial's projection contract.
 const local=createSceneModel({validateLocal:r=>{assert(r.x>=0&&r.y>=0);}}), empty={serial:0,objects:[],types:[]};
 const type={name:'local:mark',w:8,h:8,shapes:[{shape:'rect',x:0,y:0,w:8,h:8,color:'#abcdef'}],trigger:'none',actions:[]};
@@ -59,4 +136,4 @@ try {
     assert.equal(commits,2);assert.equal(acks.length,2);assert.equal(acks[0].id,id);assert.equal(acks[0].receipt.status,'applied');assert.deepEqual(acks[0],acks[1]);
   } finally {channel.close();}
 } finally {if(originalSource===undefined)delete globalThis.EventSource;else globalThis.EventSource=originalSource;globalThis.fetch=originalFetch;}
-console.log('scene-edit: preview/reject/commit/readback, expiry, conditional writes, bounded local types, mixed-case UUID dedup/dispatch/ack/query and peer ledger: OK');
+console.log('scene-edit: preview/reject/commit/readback, JSON writes, locked final projection, expiry, conditional writes, bounded local types, mixed-case UUID dedup/dispatch/ack/query and peer ledger: OK');

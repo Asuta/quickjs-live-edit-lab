@@ -178,12 +178,22 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     }finally{graphics?.close();}
   }
   render();const tx=owned.prepare(first.bindings);tx.commit();receipt(first,{kind:'boot',stage:'boot',detail:'场景已就绪',after:frame,listenerDelta:tx.delta});
+  let releasePending=false,editorRevision=new AbortController();
   const enqueue=fn=>{const result=pending.then(()=>{if(closed)throw Error('场景已关闭');return fn();});pending=result.catch(()=>{});return result;};
-  const detach=attach?.({vm,lane,session,board,available:()=>!closed&&!fault,activeBundle:()=>active.bundle,
-    readFrame:()=>vm.frame(lane),preview(f){
-      const trial=vm.newPainter(active.paintSource);
-      try{stage(trial,active,f);}finally{trial.close();display.abort?.();}
-    },render,freeze,enqueue});
+  async function previewThree(f,signal){
+    checkFrame(active,f);
+    const {hash,backend}=display.inspect();
+    if(releasePending)throw Error('新发布已取代现场预检');
+    const current=editorRevision.signal;
+    const trial=await display.candidate({hash},signal?AbortSignal.any([signal,current]):current,backend);
+    try{await trial.validate(f);}finally{trial.close();}
+  }
+  function previewCanvas(f){
+    const trial=vm.newPainter(active.paintSource);
+    try{stage(trial,active,f);}finally{trial.close();}
+  }
+  const detach=attach?.({vm,lane,session,board,available:()=>!closed&&!fault&&!releasePending,activeBundle:()=>active.bundle,
+    hold:()=>{hold();return resume;},readFrame:()=>vm.frame(lane),preview:browserRender?previewThree:previewCanvas,render,freeze,enqueue});
   if(detach!==undefined&&typeof detach!=='function')throw Error('attach 必须同步登记，并返回清理函数或 undefined');
   if(detach)onClose(detach);
   const stream=new EventSource('/host-events');onClose(()=>stream.close());
@@ -217,6 +227,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
       }finally{graphics?.close();}
     }
     stream.addEventListener('publication',e=>{
+      releasePending=true;editorRevision.abort(Error('新发布已取代现场预检'));editorRevision=new AbortController();
       const {scene,render,changed}=JSON.parse(e.data);
       // Carry unfinished work across rapid saves. A rejected pair stays paired for its
       // correction; a standalone rejection must not block the other channel's next offer.
@@ -245,7 +256,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
             if(work.render)await swapRender(render,signal);
           }
         }finally{
-          if(pendingPublication===work)pendingPublication=null;
+          if(pendingPublication===work){pendingPublication=null;releasePending=false;}
           resume();
         }
       }).catch(e=>{if(!closed&&!signal.aborted)freeze(e);});

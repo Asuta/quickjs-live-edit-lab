@@ -9,7 +9,7 @@ function fields(v, names) {
 function range(v, lo, hi, name) { need(Number.isFinite(v) && v >= lo && v <= hi, `${name} 超出 ${lo}..${hi}`); }
 function localName(v) { need(typeof v === 'string' && /^local:[a-z][a-z0-9-]{0,23}$/.test(v), '类型名须为 local:小写名'); }
 export function sync(value) { need(!value || typeof value.then !== 'function', '适配器必须同步执行'); return value; }
-const same = (a,b) => a === b || recordOrArray(a) && recordOrArray(b) && Array.isArray(a) === Array.isArray(b) &&
+export const same = (a,b) => a === b || recordOrArray(a) && recordOrArray(b) && Array.isArray(a) === Array.isArray(b) &&
   Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => Object.hasOwn(b,k) && same(a[k],b[k]));
 function recordOrArray(v) { return v !== null && typeof v === 'object'; }
 

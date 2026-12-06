@@ -50,11 +50,13 @@ function releaseBackend(backend) {
     cleanup(() => backend.context?.unconfigure()); cleanup(() => backend.device?.destroy());
   }
 }
-async function openGPU(board, signal) {
+async function openGPU(board, signal, requiredBackend) {
   let failure;
+  // An edit preflight must use the active API. Ordinary scene releases may still fall back.
+  const attempts=requiredBackend?[requiredBackend==='webgl2']:(navigator.gpu?[false,true]:[true]);
   // Three may itself switch backend during init. Use a fresh canvas for each explicit retry:
   // even a partially initialized canvas can be locked to the first context type forever.
-  for (const forceWebGL of navigator.gpu ? [false,true] : [true]) {
+  for (const forceWebGL of attempts) {
     signal.throwIfAborted();
     let renderer, initial, gl, initialized = false, lost = false;
     function dispose() {
@@ -75,6 +77,7 @@ async function openGPU(board, signal) {
       if (initial !== renderer.backend) { releaseBackend(initial); initial = renderer.backend; }
       const backend = renderer.backend.isWebGPUBackend ? 'webgpu' : renderer.backend.isWebGLBackend ? 'webgl2' : null;
       if (!backend) throw Error('未知的 Three 后端');
+      if (requiredBackend&&backend!==requiredBackend)throw Error(`编辑预检需要活动后端 ${requiredBackend}，实际取得 ${backend}`);
       if (backend === 'webgl2') {
         gl = renderer.getContext();
         if (!forceWebGL && !floatColor(gl)) throw Error('改用 WebGL 2 的 LDR 输出');
@@ -108,6 +111,7 @@ async function openGPU(board, signal) {
       check(); return {renderer, backend, check, checkSubmission, probe, dispose};
     } catch (e) { failure = e; gl ??= renderer?.backend?.gl; dispose(); signal.throwIfAborted(); }
   }
+  if(requiredBackend)throw Error(`编辑预检无法取得活动后端 ${requiredBackend}：${detail(failure)}`,{cause:failure});
   throw Error(`此游戏需要 WebGPU 或 WebGL 2：${detail(failure)}`, {cause:failure});
 }
 
@@ -137,11 +141,11 @@ function frontBuffer(board) {
 }
 
 let nextContext = 0;
-async function prepare(board, dimension, hash, scope, allocate) {
+async function prepare(board, dimension, hash, scope, allocate, requiredBackend) {
   const {signal,resources} = scope;
   const {createScene} = await import(`/render/${hash}.mjs`);
   signal.throwIfAborted(); if (typeof createScene !== 'function') throw Error('浏览器画法缺少 createScene');
-  const gpu = await allocate(signal);
+  const gpu = await allocate(signal,requiredBackend);
   resources.defer(gpu.dispose); // late GPU init after cancellation is also disposed
   const {renderer,backend} = gpu;
   const image = newCanvas(board), snapshot = image.getContext('2d', {alpha:false});
@@ -181,8 +185,8 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
   let active, front, closed = false, allocating = Promise.resolve();
   // init() cannot be interrupted. Do not briefly exhaust the browser's device/context quota
   // during a burst of saves. Only GPU allocation is sequenced, never gameplay or scene factories.
-  function allocate(signal) {
-    const result = allocating.then(() => openGPU(board,signal)); allocating = result.then(()=>{},()=>{}); return result;
+  function allocate(signal,requiredBackend) {
+    const result = allocating.then(() => openGPU(board,signal,requiredBackend)); allocating = result.then(()=>{},()=>{}); return result;
   }
   function deadline(scope) { return setTimeout(() => scope.controller.abort(Error('浏览器画法准备超时')), PREPARE_MS); }
   const boot = owner(), timer = deadline(boot);
@@ -193,9 +197,11 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
 
   // Publication ordering belongs to the player. Even a same-hash candidate must run the
   // factory anew: validation can mutate arbitrary scene-local state in update() or render().
-  async function candidate(offer, signal) {
+  async function candidate(offer, signal, requiredBackend) {
     current(); signal?.throwIfAborted();
-    const hash = version(offer), scope = owner(), timer = deadline(scope);
+    const hash = version(offer);
+    if(requiredBackend!==undefined&&!['webgpu','webgl2'].includes(requiredBackend))throw Error('编辑预检后端无效');
+    const scope = owner(), timer = deadline(scope);
     const cancel = () => scope.controller.abort(signal.reason);
     function unlink() {
       clearTimeout(timer); pending.delete(scope);
@@ -204,7 +210,7 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
     pending.add(scope); scope.signal.addEventListener('abort', unlink, {once:true});
     signal?.addEventListener('abort', cancel, {once:true});
     try {
-      const trial = await cancellable(prepare(board,dimension,hash,scope,allocate), scope.signal);
+      const trial = await cancellable(prepare(board,dimension,hash,scope,allocate,requiredBackend), scope.signal);
       scope.signal.throwIfAborted();
       let committed = false, validating = false, validated = false;
       function checkPending() {

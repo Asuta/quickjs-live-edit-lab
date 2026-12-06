@@ -58,8 +58,10 @@ if (signal[0] === '{') {
 - `readFrame()` 读取脱离 VM 引用的真实 JSON 帧；`describe(frame)` 返回 `{round,epoch,scene:{serial,objects,types,...}}`。对象 `id` 在本局稳定且唯一；`serial` 为本局单调分配号。局号、bundle、可写状态由页面在执行时复验。
 - `model.prepare(scene,ops)` 只在草案上工作。内置模型保留 **set / remove / add / define / undefine**，字段白名单、逐项 `expect`、不可删/不可新增策略、`tmp-N` 单调 ID、仍有实例禁止卸载。每批 ≤24 项，每局 ≤56 对象、≤8 个临时类型。业务对象在 `builtins` 中显式声明 `fields,validate,add?,remove?,defaults?`；`validate` 抛错拒绝。项目只描述允许暴露的字段。
 - 声明式类型保留 `local:小写名`、宽高 4–96、1–8 个有界矩形/椭圆、`#RRGGBB`，以及触发方式与最多 3 个不重复动作的配对检查。`none` 必须无动作；其他触发名称与动作 **没有默认含义**。用 `createSceneModel({validateLocal:(row,scene,type)=>{...},triggers:{触发名:{动作名:(action,type)=>{...}}}})` 显式验证坐标、动作字段与范围；执行及渲染由项目实现。不支持该类型时让 `project()` 拒绝，不能仅因形状合法就承诺能运行。
-- `project(frame,batch,snapshot)` 纯同步：执行项目级规则/能力验证，返回 `{projected,write}`。例如限制可写 phase、世界边界、对象引用关系和整帧容量；不得偷偷写 VM。`preview(projected)` 用临时 painter 离屏 stage，不 present；批次非法或预检失败不触碰现场。`commit(write,snapshot)` 在同一 JS turn 写原局；项目须自行维护稳定引用、分配号与 epoch。随后读取真实帧，核对局号、epoch+1、serial 与所有受影响行/类型。不能证明成功时冻结并返回 `unknown`，不声称回滚。已提交后画面失败另报 `presentationError`。
-- `enqueue` 必须与规则热换共用；上述模板已提供。**预检票不锁定时钟**；面板执行预检回执的具体 ops 并带 `expectEpoch`，不会再执行 planner。对象会随时间变化时，应填写 `expect` 或由 `project` 再判。读写、投影、提交 hook 全部同步，不允许 Promise 或重入。
+- `project(frame,batch,snapshot)` 纯同步，返回 `{projected,write}`。两者必须是普通 JSON 数据，分别不超过 54,000 字节；不接受 `Map`、二进制缓冲区、访问器、稀疏数组、非有限数值或循环引用。执行器保存按值快照，不依赖对象身份比较。项目仍负责验证 phase、世界边界和对象引用关系，不得在投影时写 VM。
+- `preview(projected,signal)` 不提交或呈现画面。Canvas 画笔可同步离屏预检；Three.js 用独立实例和**实际活动后端**验证，不调用活动场景的 `update()`。无法取得相同后端时拒绝编辑。新场景发布、编辑到期或通道关闭会中止候选，将共享队列交给后续工作。
+- 等待预检后复核局号、bundle、epoch、操作前提和写入计划。若只是最终投影帧变化，宿主短暂保持时钟、暂存输入，在隔离实例里验证这张最终帧。确认最终投影仍一致后，才在同一 JS turn 完成 `commit(write,snapshot)` 和权威读回；任一提交前校验失败返回 `retained`，不写原局并解除保持。提交后仍核对 epoch+1、serial 与所有受影响行/类型；不能证明成功时冻结并返回 `unknown`。已提交后画面失败另报 `presentationError`。
+- `enqueue` 必须与规则热换共用；上述模板已提供。**预检票不锁定时钟**；面板执行预检回执的具体 ops 并带 `expectEpoch`，不会再执行 planner。对象会随时间变化时，应填写 `expect` 或由 `project` 再判。读帧、读写、投影、提交 hook 全部同步，不允许 Promise 或重入；渲染预检是唯一可异步等待的 hook。
 - `{"plan":"scene => [...]"}` 仅面向可信本地开发者：一次性、受中断/内存预算限制的独立 QuickJS painter realm，通过 JSON 传快照，仅返回操作数组，不在浏览器主世界/Node eval，不持有活局引用。脚本 ≤8 KiB；容量/拒绝不降低验证等级，不是敌对代码安全承诺。
 
 ## CLI / HTTP 回执
