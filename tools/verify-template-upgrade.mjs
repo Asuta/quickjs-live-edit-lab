@@ -10,6 +10,7 @@ import {readPublication,sourceHash} from '../framework/runtime/publication.mjs';
 import {chromium,expect} from 'playwright/test';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
 import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
+import {verifyStyleUpgrade} from './verify-style-upgrade.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url)),temp=await mkdtemp(path.join(tmpdir(),'qjs-framework-'));
 const safe=await realpath(temp),project=path.join(temp,'starter'),opts={env:{...process.env,ZIG:'intentionally-unavailable'},stdio:'inherit'};
@@ -35,9 +36,9 @@ async function publish(files,notes={}){const hold=path.join(project,'.scene-hold
   for(const [name,text] of Object.entries(files))await writeFile(path.join(project,name),text);
   for(const [channel,text] of Object.entries(notes))run(['runtime/release-note.mjs',channel,text],project);
 }finally{assert.equal(await realpath(hold),path.join(safe,'starter','.scene-hold'));await rm(hold);}}
-async function change(p,files,kind,stage,notes){const prior=(await inspect(p)).reports.at(-1).bundle;await publish(files,notes);
-  await eventually(async()=>(await inspect(p)).reports.at(-1).bundle).not.toBe(prior);
-  const s=await inspect(p),r=s.reports.at(-1);assert.equal(r.kind,kind,JSON.stringify(r));assert.equal(r.stage,stage,JSON.stringify(r));
+async function change(p,files,kind,stage,notes){const prior=(await inspect(p)).latestReports.game.bundle;await publish(files,notes);
+  await eventually(async()=>(await inspect(p)).latestReports.game.bundle).not.toBe(prior);
+  const s=await inspect(p),r=s.latestReports.game;assert.equal(r.kind,kind,JSON.stringify(r));assert.equal(r.stage,stage,JSON.stringify(r));
   assert.equal(s.mounts,1);assert.ok(s.sameBody&&s.sameCallbacks);return s;
 }
 // Force a complete hold/create/write/remove cycle between reads. No reliance on debounce timing.
@@ -104,24 +105,24 @@ try{
   assert.match(await p.locator('#notice').textContent(),/已与当前局同步/);
   const restoredOffer=await fetch(url+'scene').then(r=>r.json());
   assert.equal(restoredOffer.bundle,before.bundle);assert.ok(!Object.hasOwn(restoredOffer,'summary'),'manual scene rollback replayed old label');
-  const latest=restored.reports.at(-1);
+  const latest=restored.latestReports.game;
   await eventually(async()=>{
     const status=await fetch(url+'status').then(r=>r.json());
-    return status.reports.some(r=>r.session===latest.session&&r.kind==='synced'&&r.receiptSequence===latest.receiptSequence);
+    return status.reports.some(r=>(r.channel??'game')==='game'&&r.session===latest.session&&r.kind==='synced'&&r.receiptSequence===latest.receiptSequence);
   }).toBe(true);
   // A late request from the preceding rejection must not overwrite the synchronized receipt.
   const recorded=await p.evaluate(async stale=>{
     const response=await fetch('/receipt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(stale)});
     if(!response.ok)throw Error('receipt rejected');
-    return (await fetch('/status').then(r=>r.json())).reports.find(r=>r.session===stale.session);
-  },bad.reports.at(-1));
+    return (await fetch('/status').then(r=>r.json())).reports.find(r=>(r.channel??'game')==='game'&&r.session===stale.session);
+  },bad.latestReports.game);
   assert.equal(recorded.receiptSequence,latest.receiptSequence);assert.equal(recorded.kind,'synced');
   const globalView=replace(code,'speed:speed(),player:', 'best:globalThis.best??0,speed:speed(),player:');
   const unproven=await change(p,{'game.mjs':globalView},'retained','preflight.project');
   assert.deepEqual(unproven.frame,before.frame);assert.equal(unproven.revision,before.revision);
   const interruptedCode=replace(code,'state.steps++;','for(let i=0;i<450000;i++)state.steps++;');
   const interrupted=await change(p,{'game.mjs':interruptedCode},'retained','preflight.sample');
-  assert.match(interrupted.reports.at(-1).detail,/interrupt|budget|超时|预算/i);
+  assert.match(interrupted.latestReports.game.detail,/interrupt|budget|超时|预算/i);
   assert.deepEqual(interrupted.frame,before.frame);assert.equal(interrupted.bundle,before.bundle);
   const paint=await read('renderer.mjs'),invalidPaint=replace(paint,'const {x,y}=frame.player;',"if(frame.phase==='paused'&&frame.checkpoint>0)throw Error('projection rejected');const {x,y}=frame.player;");
   const rejected=await change(p,{'game.mjs':upgrade,'renderer.mjs':invalidPaint,'migration.mjs':policy},'retained','preflight.paint');assert.deepEqual(rejected.frame,before.frame);assert.equal(rejected.revision,before.revision);
@@ -153,6 +154,7 @@ try{
   }
   assert.deepEqual((await inspect(p)).frame,b.frame);
   const fresh=await open(url);assert.equal((await inspect(fresh)).frame.checkpoint,0);assert.equal(await fresh.locator('#release-feed .release-note').count(),0);
+  await verifyStyleUpgrade(p,fresh,await read('style.css'),source=>writeFile(path.join(project,'style.css'),source));
   await fresh.close();
   await verifyHudUpgrade(p,await read('game.mjs'),source=>publish({'game.mjs':source}),()=>p.clock.runFor(120));
   console.log(`PASS standalone: stable multi-file publication, direct/applied, retained + revert/synced without stale scene label, stale receipt ignored, unproven projection and over-budget candidate retained, failed paint retained, migrated/applied; round=${b.frame.round}, steps=${b.frame.steps}, mounts=${b.mounts}, identities preserved, input A→B→A manual rollback used default note, paused feed newest-first/limit 3/3000ms expiry, fresh defaults`);

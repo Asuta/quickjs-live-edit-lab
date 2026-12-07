@@ -2,6 +2,7 @@ import {createSurface} from '/canvas.mjs';
 import {createHud,validateHud} from '/hud.mjs';
 import {createListenerHost} from '/listener-host.mjs';
 import {createInputHost,releaseSummary} from '/input-host.mjs';
+import {createStyleHost} from '/style-host.mjs';
 
 // Presentation only: lifetime and ordering do not consult the VM or the gameplay clock.
 function createReleaseFeed(region){
@@ -151,16 +152,18 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   onClose(()=>inputHost.close());
   const snapshot=f=>f&&({phase:f.phase,round:f.round,steps:f.steps,score:f.score,dataVersion:f.dataVersion??1});
   let receiptSequence=0;
-  function receipt(offer,{kind,stage,detail,before,after,listenerDelta,migration,channel,renderHash,activeRenderHash},previous){
+  function receipt(offer,{kind,stage,detail,before,after,listenerDelta,migration,channel,renderHash,activeRenderHash,styleHash,activeStyleHash},previous){
     const applied=previous&&active===offer&&previous.bundle!==offer.bundle&&stage==='applied'&&['direct','paint','migrated'].includes(kind);
     const summary=applied?releaseSummary(offer.summary):undefined;
     const r={session,receiptSequence:++receiptSequence,surface:display.surface,kind,stage,bundle:offer.bundle,appliedBundle:active.bundle,edition,revision:vm.revision(),mounts:vm.starts(),
       sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),before:snapshot(before),after:snapshot(after),listenerDelta,migration,detail,...(summary?{summary}:{}),
-      ...(browserRender?{activeRenderHash:activeRenderHash??display.inspect().hash}:{}),...(channel?{channel,renderHash}:{})};
+      ...(browserRender?{activeRenderHash:activeRenderHash??display.inspect().hash}:{}),...(channel?{channel}:{}),
+      ...(channel==='render'?{renderHash}:{}),...(channel==='style'?{styleHash,activeStyleHash}:{})};
     const key=channel??'game';latestReports[key]=r;
     reports.push(r);if(reports.length>20)reports.shift();
-    $('receipt').textContent=JSON.stringify(browserRender?{...r,byChannel:latestReports}:r,null,2);
+    $('receipt').textContent=JSON.stringify({...r,byChannel:latestReports},null,2);
     const messages=Object.entries(latestReports).map(([name,item])=>{
+      if(name==='style')return item.kind==='retained'?`样式 · [${item.stage}] ${item.detail}`:`样式 · ${item.detail}`;
       const text=item.kind==='retained'?`更新失败 [${item.stage}]，保留第 ${item.edition} 版：${item.detail}`:
         item.kind==='installed-error'?`第 ${item.edition} 版已安装但已暂停 [${item.stage}]：${item.detail}`:`第 ${item.edition} 版 · ${item.detail}`;
       return browserRender?`${name==='render'?'画法':'玩法'} · ${text}`:text;
@@ -227,6 +230,12 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   if(detach!==undefined&&typeof detach!=='function')throw Error('attach 必须同步登记，并返回清理函数或 undefined');
   if(detach)onClose(detach);
   const stream=new EventSource('/host-events');onClose(()=>stream.close());
+  const styleHost=createStyleHost(result=>{
+    receipt(active,{...result,before:frame,after:frame});
+    if(result.stage==='style.applied')releaseFeed.add('样式已更新');
+  });
+  onClose(()=>styleHost.close());
+  stream.addEventListener('style',e=>styleHost.update(JSON.parse(e.data)));
   if(!browserRender){
     stream.onmessage=e=>{const offer=JSON.parse(e.data);if(offer.bundle===seen)return;seen=offer.bundle;const turn=++seq;void enqueue(()=>apply(offer,turn)).catch(e=>{if(!closed)freeze(e);});};
   }else{

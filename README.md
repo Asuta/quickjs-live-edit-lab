@@ -53,7 +53,8 @@ Three.js 项目使用本地安装的锁定版本。浏览器在开局前尝试 W
 | `render-scene.mjs` | 仅 Three.js 项目：用浏览器里的 Three.js 定义画面，并根据玩法帧更新场景。 |
 | `input.mjs`、`listeners.json` | 设备事件适配器、额外画布监听。只接收/转发事实，普通改键无需改动这里。 |
 | `migration.mjs` | 明确支持的旧→新数据版本和允许写入的标量字段，新开局不重放迁移。 |
-| `main.mjs`、`index.html`、`style.css` | 项目自己的页面和开发工具接线；改变 DOM/宿主需要重新加载。 |
+| `style.css` | 保存后各页面加载完整新版样式表，成功后原位替换。可在 `byChannel.style` 核对该页实际生效的 `activeStyleHash`。 |
+| `main.mjs`、`index.html` | 项目自己的页面和开发工具接线，改变 DOM 或宿主需要重新加载。 |
 | `runtime/` | 自包含框架快照。母仓库后续升级不会自动影响已生成项目。 |
 
 完整输入约定、暂缓多文件发布和迁移示例见[模板说明](<templates/browser-game/README.md>)。

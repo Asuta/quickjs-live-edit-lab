@@ -1,6 +1,6 @@
 import http from 'node:http';
-import {readFile,stat} from 'node:fs/promises';
-import {watch} from 'node:fs';
+import {open,readFile,stat} from 'node:fs/promises';
+import {constants,watch,watchFile,unwatchFile} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {readPublication,readSource,sourceHash as digest,sceneBundleHash} from './publication.mjs';
 import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note.mjs';
@@ -9,7 +9,7 @@ import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note
 const browserGameAssets={
   '/':'index.html','/style.css':'style.css','/main.mjs':'main.mjs','/player.mjs':'runtime/player.mjs',
   '/input-host.mjs':'runtime/input-host.mjs','/canvas.mjs':'runtime/canvas.mjs','/hud.mjs':'runtime/hud.mjs',
-  '/listener-host.mjs':'runtime/listener-host.mjs','/engine.js':'runtime/engine/client.js',
+  '/listener-host.mjs':'runtime/listener-host.mjs','/style-host.mjs':'runtime/style-host.mjs','/engine.js':'runtime/engine/client.js',
   '/engine.wasm':'runtime/dist/engine.wasm',
 };
 const contentTypes={html:'text/html; charset=utf-8',css:'text/css; charset=utf-8',
@@ -194,6 +194,40 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     const file=new URL(name,here),type=contentTypes[file.pathname.split('.').pop()]??'application/octet-stream';
     return [route,[file,type]];
   }));
+  // Snapshot the bytes at the mapped path. Keep the URL directory unchanged for relative url() and @import.
+  const styleFile=files.get('/style.css')[0],styleSnapshots=new Map();
+  const styleEvent=offer=>`event: style\ndata: ${JSON.stringify(offer)}\n\n`;
+  let styleOffer,lastStyleHash,styleReading=false,styleGeneration=0,styleDebounce;
+  async function readStyle(file){
+    const handle=await open(file,constants.O_RDONLY|(constants.O_NONBLOCK??0));
+    try{
+      if(!(await handle.stat()).isFile())throw Error('样式表必须是普通文件');
+      return await handle.readFile();
+    }finally{await handle.close();}
+  }
+  async function refreshStyle(){
+    if(styleReading)return;
+    styleReading=true;
+    let hash,error;
+    try{
+      const batch=await readPublication(here,[styleFile],readStyle,()=>styleGeneration,new Set([styleFile]));
+      if(!batch)return;
+      const bytes=valueOf(batch[0]);hash=digest(bytes);
+      const previous=styleSnapshots.get(hash);
+      if(previous&&!previous.equals(bytes))throw Error('样式版本哈希冲突');
+      if(hash!==lastStyleHash){
+        styleSnapshots.delete(hash);styleSnapshots.set(hash,bytes);lastStyleHash=hash;
+        if(styleSnapshots.size>16)styleSnapshots.delete(styleSnapshots.keys().next().value);
+      }
+    }catch(e){error=e.message;hash??=digest(`style-error:${error}`);}
+    finally{styleReading=false;}
+    if(styleOffer?.hash===hash&&styleOffer.error===error)return;
+    styleOffer=error?{hash,error}:{hash};
+    for(const res of subscribers)send(res,styleEvent(styleOffer));
+  }
+  function scheduleStyle(){
+    styleGeneration++;clearTimeout(styleDebounce);styleDebounce=setTimeout(()=>void refreshStyle(),90);
+  }
   function json(res,o,status=200){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(JSON.stringify(o));}
   const server=http.createServer(async(req,res)=>{
     try{
@@ -214,15 +248,29 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
           res.writeHead(200,{'Content-Type':contentTypes.mjs,'Cache-Control':'private, max-age=31536000, immutable'});
           res.end(renderSnapshots.get(version));return;
         }
-        if(path==='/status'){json(res,{bundle:latest.bundle,boot:boot.bundle,error:latest.error,stage:latest.stage,capabilities,subscribers:subscribers.size,reports:[...reports.values()].flatMap(channels=>[...channels.values()]),input:inputOffer,render:renderOffer});return;}
+        if(path==='/style.css'){
+          const version=new URL(req.url,origin).searchParams.get('__style_snapshot');
+          const hash=version??lastStyleHash,bytes=styleSnapshots.get(hash);
+          if(!bytes){json(res,{error:'not found'},404);return;}
+          if(version!==null)res.setHeader('Cache-Control','private, max-age=31536000, immutable');
+          res.setHeader('Server-Timing',`style-snapshot;desc="${hash}"`);
+          res.writeHead(200,{'Content-Type':contentTypes.css});res.end(bytes);return;
+        }
+        if(path==='/status'){json(res,{bundle:latest.bundle,boot:boot.bundle,error:latest.error,stage:latest.stage,capabilities,subscribers:subscribers.size,reports:[...reports.values()].flatMap(channels=>[...channels.values()]),input:inputOffer,render:renderOffer,style:styleOffer});return;}
         if(path==='/host-events'){
           res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Connection':'keep-alive'});
           subscribers.add(res);res.once('close',()=>subscribers.delete(res));
           const paired=renderFile?renderEvent(renderOffer)+publicationEvent(latest,renderOffer,{scene:true,render:true}):'';
-          send(res,`retry: 1000\ndata: ${JSON.stringify(latest)}\n\n${inputEvent(inputOffer)}${paired}`);return;
+          const style=styleOffer?styleEvent(styleOffer):'';
+          send(res,`retry: 1000\ndata: ${JSON.stringify(latest)}\n\n${inputEvent(inputOffer)}${paired}${style}`);return;
         }
         if(files.has(path)){
           const [file,type]=files.get(path);const bytes=await readFile(file);
+          if(path==='/'&&type===contentTypes.html){
+            // Pin the starter's first stylesheet request to the snapshot chosen for this document.
+            const href=lastStyleHash?`/style.css?__style_snapshot=${lastStyleHash}`:'/style.css';
+            res.writeHead(200,{'Content-Type':type});res.end(bytes.toString('utf8').replaceAll('/style.css?__style_snapshot=current',href));return;
+          }
           res.writeHead(200,{'Content-Type':type});res.end(bytes);return;
         }
         if(path==='/favicon.ico'){res.writeHead(204);res.end();return;}
@@ -233,7 +281,8 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
         const report=JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if(typeof report.session!=='string'||!/^[-\w]{1,48}$/.test(report.session)||!phases.has(report.kind))throw Error('invalid receipt');
         const channel=report.channel??'game';
-        if(channel!=='game'&&channel!=='render')throw Error('invalid receipt channel');
+        if(channel!=='game'&&channel!=='render'&&channel!=='style')throw Error('invalid receipt channel');
+        if(channel==='style'&&!['paint','synced','retained'].includes(report.kind))throw Error('invalid style receipt');
         const channels=reports.get(report.session)??new Map();
         // Independent POSTs may arrive out of order, even across the two halves of one pair.
         const previous=channels.get(channel);
@@ -259,14 +308,23 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   await checkDependencies?.(here);
   const watched=new Set(filesToScan.map(file=>file.pathname.split('/').pop()).concat('.scene-hold'));
   const watcher=watch(fileURLToPath(here),(_,name)=>{
+    if(!name||String(name)==='.scene-hold')scheduleStyle();
     if(!name||watched.has(String(name))){writeGeneration++;clearTimeout(debounce);debounce=setTimeout(()=>void refresh(),90);}
   });
-  try{await refresh();if(!boot)throw Error(`初始场景不可用：${latest?.error??'发布已暂停'}`);}
-  catch(e){watcher.close();clearTimeout(debounce);throw e;}
-  const fallback=setInterval(()=>void refresh(),1500);fallback.unref();
+  // Follow the mapped file across atomic replacements and missing/recreated parent directories.
+  let styleWatcher;
+  try{styleWatcher=watchFile(styleFile,{persistent:false,interval:200},scheduleStyle);}
+  catch{/* The periodic scan still reports inaccessible mappings and retries. */}
+  const stopWatching=()=>{
+    watcher.close();if(styleWatcher)unwatchFile(styleFile,scheduleStyle);
+    clearTimeout(debounce);clearTimeout(styleDebounce);
+  };
+  try{await Promise.all([refresh(),refreshStyle()]);if(!boot)throw Error(`初始场景不可用：${latest?.error??'发布已暂停'}`);}
+  catch(e){stopWatching();throw e;}
+  const fallback=setInterval(()=>{void refresh();void refreshStyle();},1500);fallback.unref();
   const heartbeat=setInterval(()=>{for(const res of subscribers)send(res,': heartbeat\n\n');},15000);heartbeat.unref();
-  server.on('close',()=>{editor?.close();watcher.close();clearInterval(fallback);clearInterval(heartbeat);clearTimeout(debounce);});
-  server.on('error',e=>{console.error(e.message);watcher.close();process.exitCode=1;});
+  server.on('close',()=>{editor?.close();stopWatching();clearInterval(fallback);clearInterval(heartbeat);});
+  server.on('error',e=>{console.error(e.message);stopWatching();process.exitCode=1;});
   server.listen(port,'127.0.0.1',()=>console.log(`${urlLabel}=http://127.0.0.1:${server.address().port}/ bundle=${latest.bundle}`));
   return server;
 }
