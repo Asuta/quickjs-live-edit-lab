@@ -8,7 +8,7 @@ import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note
 // Explicit URL allowlist. Values resolve against the game directory, never the request URL.
 const browserGameAssets={
   '/':'index.html','/style.css':'style.css','/main.mjs':'main.mjs','/player.mjs':'runtime/player.mjs',
-  '/input-host.mjs':'runtime/input-host.mjs','/canvas.mjs':'runtime/canvas.mjs',
+  '/input-host.mjs':'runtime/input-host.mjs','/canvas.mjs':'runtime/canvas.mjs','/hud.mjs':'runtime/hud.mjs',
   '/listener-host.mjs':'runtime/listener-host.mjs','/engine.js':'runtime/engine/client.js',
   '/engine.wasm':'runtime/dist/engine.wasm',
 };

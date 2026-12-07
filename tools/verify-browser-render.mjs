@@ -343,8 +343,9 @@ async function reviewReleases(lane) {
   assert.equal(resumed.state.bundle, fault.bundle); assert.equal(resumed.state.edition, fault.edition);
   await wait(page, n => window.gameLab.inspect().frame.steps > n, resumed.state.frame.steps);
   await page.keyboard.press('Escape'); await wait(page, () => window.gameLab.inspect().frame.phase === 'paused');
-  const paused = await inspect(page); assert.equal(await page.locator('#phase').textContent(), '已暂停');
-  assert.equal(await page.locator('#score').textContent(), String(paused.frame.score));
+  const paused = await inspect(page);
+  await wait(page, score => document.querySelector('#phase').textContent === '已暂停' &&
+    document.querySelector('#game-hud [data-hud-id="score"] b')?.textContent === String(score), paused.frame.score);
   console.log('PASS joint incompatible fields, isolated game-only preflight, retained pair, independent latest receipts, render-fault clock/HUD/input recovery');
 
   // A real asynchronous WebGPU operation completes before either draw. First candidate frame is

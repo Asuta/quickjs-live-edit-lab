@@ -10,6 +10,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
+import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
 
 if(!process.env.npm_execpath)throw Error('请使用 npm run verify:three 执行验收');
 const root=fileURLToPath(new URL('../',import.meta.url));
@@ -115,10 +116,13 @@ function variant(starter,cameraType,reject=false){
     }};
   }\n`;
 }
+async function publish(project,name,source){
+  const hold=path.join(project.dir,'.scene-hold');await writeFile(hold,'',{flag:'wx'});
+  try{await writeFile(path.join(project.dir,name),source);}finally{assert.equal(await realpath(hold),hold);await rm(hold);}
+}
 async function swap(project,pages,source,kind,stage){
   const before=await Promise.all(pages.map(inspect)),offered=hash(source);
-  const hold=path.join(project.dir,'.scene-hold');await writeFile(hold,'',{flag:'wx'});
-  try{await writeFile(path.join(project.dir,'render-scene.mjs'),source);}finally{assert.equal(await realpath(hold),hold);await rm(hold);}
+  await publish(project,'render-scene.mjs',source);
   await Promise.all(pages.map(async(p,i)=>{
     const old=before[i];await p.waitForFunction(expected=>window.gameLab.inspect().latestReports.render?.renderHash===expected,offered);
     const now=await inspect(p),r=now.latestReports.render;
@@ -191,6 +195,10 @@ async function verifyThree(project,dimension,cameraType){
     assert.equal((await pixels(p)).digest,after[i].digest,'every paused board pixel must survive rejection');
     const {frame,revision}=lanes[i];
     console.log(`PASS ${dimension}/${backends[i]} ${cameraType}: round=${frame.round}, steps=${frame.steps}, x=${frame.player.x}, score=${frame.score}, revision=${revision}, mounts=1, identities preserved; render.applied → render.preflight retained RGBA=${after[i].digest.slice(0,16)}`);
+    if(dimension==='3d'&&backends[i]==='webgl2'){
+      const game=await readFile(path.join(project.dir,'game.mjs'),'utf8');
+      await verifyHudUpgrade(p,game,source=>publish(project,'game.mjs',source));
+    }
     await p.close();
   }
 }

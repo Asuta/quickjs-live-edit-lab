@@ -44,6 +44,12 @@ export function startGame(label) {
   }
   function view(){
     return {frameSchema:'starter/scene@1',dataVersion:1,migrationFields:[],label,
+      hud:[
+        {type:'text',id:'score',label:'分数',value:state.score},
+        {type:'text',id:'hint',label:'方向键或 A / D 移动，Esc 暂停'},
+        {type:'button',id:'left',label:'向左移动'},
+        {type:'button',id:'right',label:'向右移动'},
+      ],
       captureKeys:Object.keys(bindings()),pressedControls:Object.values(state.sources),
       phase:state.phase,round:state.round,steps:state.steps,score:state.score,speed:speed(),player:body[0]};
   }

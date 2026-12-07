@@ -1,4 +1,5 @@
 import {createSurface} from '/canvas.mjs';
+import {createHud,validateHud} from '/hud.mjs';
 import {createListenerHost} from '/listener-host.mjs';
 import {createInputHost,releaseSummary} from '/input-host.mjs';
 
@@ -63,10 +64,13 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   let pendingFrame=null; // Most recent input projection; frame is the last successful presentation.
   const deferredInput=[], latestReports={};
   onClose(()=>{closed=true;stop();deferredInput.length=0;});
+  const hud=$('game-hud'),presentHud=hud&&createHud(hud),legacyScore=$('score');
   const phases={ready:'待开始',playing:'进行中',paused:'已暂停',won:'已完成',lost:'已结束'};
   function checkFrame(offer,f){
     if(!f||f.frameSchema!==offer.schema||!Object.hasOwn(phases,f.phase)||!Number.isFinite(f.score)||!Number.isInteger(f.round))
       throw Error('帧缺少约定的 schema、phase、score 或 round');
+    validateHud(f.hud);
+    if(f.hud?.length&&!hud)throw Error('显示 HUD 需要 #game-hud 容器');
   }
   function stage(p,offer,f){
     checkFrame(offer,f);display.stage(browserRender ? f : p.draw(f,display.surface));
@@ -83,13 +87,18 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     if(!closed&&!fault)for(const event of deferredInput.splice(0))command(event);
     clock();
   }
-  const touchButtons=[...document.querySelectorAll('[data-hold]')];
+  const touchButtons=[...document.querySelectorAll('[data-hold]')].filter(b=>!hud?.contains(b));
   function syncFrame(f){
-    for(const b of touchButtons)b.classList.toggle('pressed',f.pressedControls?.includes(b.dataset.hold)??false);
-    $('score').textContent=f.score;$('phase').textContent=phases[f.phase];
+    // Retiring a held HUD button may deliver a release and schedule another frame.
+    frame=f;pendingFrame=null;
+    const pressed=Array.isArray(f.pressedControls)?f.pressedControls:[];
+    presentHud?.(f.hud,pressed);
+    for(const b of touchButtons)b.classList.toggle('pressed',pressed.includes(b.dataset.hold));
+    if(legacyScore)legacyScore.textContent=f.score;
+    $('phase').textContent=phases[f.phase];
     $('primary').disabled=f.phase==='playing';$('primary').textContent=({ready:'开始',paused:'继续',won:'再玩一局',lost:'再玩一局'})[f.phase]??'进行中';
     $('pause').disabled=f.phase!=='playing'&&f.phase!=='paused';$('pause').textContent=f.phase==='paused'?'继续':'暂停';
-    frame=f;pendingFrame=null;onFrame?.(f);clock();
+    onFrame?.(f);clock();
   }
   class DrawError extends Error {}
   function presentLive(f){
@@ -135,7 +144,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   }
   const releaseFeed=createReleaseFeed($('release-feed'));onClose(()=>releaseFeed.close());
   const inputHost=createInputHost({board,command,captureKey:code=>(pendingFrame??frame)?.captureKeys?.includes(code)??false,
-    primary:$('primary'),pause:$('pause'),reset:$('reset'),touchButtons},r=>{
+    primary:$('primary'),pause:$('pause'),reset:$('reset'),touchButtons,hud},r=>{
       $('input-state').textContent=`${r.kind} · ${r.active?.slice(0,8)??'—'} · ${r.detail}`;
       if(r.kind==='applied'&&r.offered===r.active)releaseFeed.add(r.summary??'输入已更新');
     },clock);
@@ -232,10 +241,10 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
       let graphics,f,installed=false,stage='render.prepare';
       try{
         graphics=await display.candidate(offer,signal);stage='render.preflight';
-        await graphics.validate(vm.frame(lane));signal.throwIfAborted();
+        const sample=vm.frame(lane);checkFrame(active,sample);await graphics.validate(sample);signal.throwIfAborted();
         // Stop only for the final sample. No VM ticks, input or editor writes can invalidate
         // the exact bitmap while the WebGPU validation scopes are settling.
-        hold();f=vm.frame(lane);await graphics.validate(f);signal.throwIfAborted();
+        hold();f=vm.frame(lane);checkFrame(active,f);await graphics.validate(f);signal.throwIfAborted();
         graphics.commit();installed=true;
         if(fault==='render')fault=null;
         syncFrame(f);report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);

@@ -9,6 +9,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {readPublication,sourceHash} from '../framework/runtime/publication.mjs';
 import {chromium,expect} from 'playwright/test';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
+import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url)),temp=await mkdtemp(path.join(tmpdir(),'qjs-framework-'));
 const safe=await realpath(temp),project=path.join(temp,'starter'),opts={env:{...process.env,ZIG:'intentionally-unavailable'},stdio:'inherit'};
@@ -152,6 +153,8 @@ try{
   }
   assert.deepEqual((await inspect(p)).frame,b.frame);
   const fresh=await open(url);assert.equal((await inspect(fresh)).frame.checkpoint,0);assert.equal(await fresh.locator('#release-feed .release-note').count(),0);
+  await fresh.close();
+  await verifyHudUpgrade(p,await read('game.mjs'),source=>publish({'game.mjs':source}),()=>p.clock.runFor(120));
   console.log(`PASS standalone: stable multi-file publication, direct/applied, retained + revert/synced without stale scene label, stale receipt ignored, unproven projection and over-budget candidate retained, failed paint retained, migrated/applied; round=${b.frame.round}, steps=${b.frame.steps}, mounts=${b.mounts}, identities preserved, input A→B→A manual rollback used default note, paused feed newest-first/limit 3/3000ms expiry, fresh defaults`);
 }finally{
   await browser?.close();if(server&&server.exitCode===null&&server.signalCode===null){const done=once(server,'exit');server.kill();await done;}

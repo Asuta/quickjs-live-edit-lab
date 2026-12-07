@@ -33,6 +33,25 @@
 
 **视图和事务**：薄模板的 `startGame` 返回 `{tick,input,view,body,collisionBody}`，`view()` 包含 `frameSchema`、`phase`、`round`、`score`，其余由游戏与画法约定。多文件升级时，可在项目根创建空文件 `.scene-hold`，改完一起保存后移除。输入设备模块是独立版本，键位映射则属于场景版本。修改 HTML、CSS、页面宿主或引擎后需要刷新，不是同局热换。
 
+## 随玩法热更新的 HUD
+
+在 `game.mjs` 的 `view()` 返回值里用 `hud` 声明当前帧的完整界面。Canvas 2D、Three.js 2D 和 3D 共用这个字段。每项提供唯一且稳定的字符串 `id` 和文本 `label`，数组顺序决定显示顺序。例如在已有 `view()` 里加入以下属性：
+
+```js
+hud: [
+  {id:'score', type:'text', label:'分数', value:state.score},
+  {id:'hint', type:'text', label:'按住按钮向左移动'},
+  {id:'progress', type:'progress', label:'进度', value:state.score, max:100},
+  {id:'left', type:'button', label:'向左移动'},
+],
+```
+
+- `text.value` 可省略，或填写字符串、有限数值。`progress.value` 是有限数，`max` 是正的有限数，进度条的显示范围为 0 到 `max`。
+- `button.id` 随按下和释放事件进入 `input()` 的 `control`。模板处理指针以及按钮获得焦点后的 Space / Enter；增加按钮时在玩法里解释相应 `control`。移除正在按住的按钮也会释放它的输入来源。
+- 从数组删掉项目，下一帧就撤掉相应组件。`hud: []` 或省略字段会清空玩法界面。已有帧协议中的 `score` 仍是数值，是否显示分数由 `hud` 决定。
+- 修改已有组件的声明使用 `scene` 热更新。浏览器先校验候选帧，只有提交成功才更新可见 HUD；被拒绝时当前局和页面上的旧 HUD 一起保留。新增浏览器组件类型或修改固定页面、宿主 CSS 时需要更新宿主并重新加载页面。
+- 需要空间位置、透视或遮挡的仪表由 Canvas 或 Three.js 画法按帧绘制。同步修改帧和原生画法时，用 `.scene-hold` 一起发布。
+
 ### 为本次热更新附一句说明（可选）
 
 为场景包或设备输入适配器写说明时，在游戏根目录先暂停发布，再编辑源码，最后只为实际改动的通道写说明。例如 PowerShell：
