@@ -1,6 +1,6 @@
 # QuickJS 热更新游戏框架
 
-用 JavaScript 写浏览器小游戏，保存兼容的玩法代码，**正在运行的这一局继续**。仓库只包含框架、可选开发工具和一个能移动方块的起步模板。没有关卡、素材包或需要先启动的示例游戏。
+用 JavaScript 写浏览器小游戏，保存兼容的玩法代码，**正在运行的这一局继续**。默认模板从一个可移动的方块开始。也可以选用 Phaser 2D 宿主，从带真实碰撞的物理场景开始。
 
 ## 创建你的项目
 
@@ -31,6 +31,19 @@ npm start
 这些规则只用于创建新项目，不改写已有项目的运行时快照或画法。
 
 Three.js 项目使用本地安装的锁定版本。浏览器在开局前尝试 WebGPU，再尝试 WebGL 2；两者均不可用时，页面提示设备要求并停在启动页。可在页面回执的 `surface.backend` 查看实际后端。上述命令均支持 `--title`。
+
+### 用 Phaser 托管 2D 游戏
+
+```sh
+npm run create:game -- ./games/phaser-starter --host phaser
+cd games/phaser-starter
+npm ci
+npm start
+```
+
+Phaser 3.90 的 Scene 提供每帧回调，Arcade Physics 管理光球、方块、静态柱与轨道，物体之间都会碰撞。QuickJS 根据碰撞事实决定得分，根据物理按键决定移动意图，并生成 HUD。方块清单由玩法 `view().bodies` 声明，增删或移动方块也是同局热更；只有改世界配置、相机或 Phaser 插件才需要刷新页面。打开 `GAME_URL`，开始运行，让光球碰到轨道得分，暂停后把 `game.mjs` 的 `collisionPoints()` 从 `1` 改为 `5`。收到 `direct / applied` 后继续游戏，下次碰撞会按新规则得分。此次发布复用正在运行的 Phaser 场景和刚体。
+
+浏览器侧的 `host.mjs` 定义场景与物理世界，修改后需刷新。QuickJS 预检只校验候选玩法帧，只有实际游戏步进才推进物理世界。详细用法见 [Phaser 项目说明](<templates/browser-phaser/README.md>)。
 
 ### 随玩法热更新的 HUD
 
@@ -80,6 +93,8 @@ npm run verify:adapters
 # 从临时独立项目检查浏览器收到的同局升级回执。
 npx playwright install chromium
 npm run verify:upgrade
+# 在真实 Phaser 场景中验证碰撞规则热更与失败保留。
+npm run verify:phaser
 # 需可初始化 WebGPU 和 WebGL 2 的 Chromium，另验真实 GPU 画面和拒绝启动路径。
 npm run verify:three
 npm run verify:browser-render

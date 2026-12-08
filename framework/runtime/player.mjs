@@ -36,15 +36,22 @@ async function openSurface(board,dimension,renderer,renderOffer){
   throw Error(`不支持的渲染配置：${dimension} / ${renderer}`);
 }
 
-async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close){
+async function boot({attach,onFrame,openHost,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close){
   const browserRender=renderer==='three';
+  if(openHost&&browserRender)throw Error('同一玩家只能由一个引擎宿主驱动');
+  const drawsFrame=Boolean(openHost)||browserRender;
   const [wasm,first]=await Promise.all([load('/engine.wasm').then(r=>r.arrayBuffer()),load('/scene').then(r=>r.json())]);
   Object.assign(bootstrap,{stage:'boot.protocol',protocol:first?.protocol,bundle:first?.bundle});
   if(first?.protocol!==3)throw Error('需要场景协议 3，无法使用旧宿主');
   const {requireOffer,requireMigrationEngine,declaration,applyRelease}=await import('/migration-host.mjs');
   requireOffer(first);bootstrap.stage='boot.graphics';
-  const original=$('board'),display=await openSurface(original,dimension,renderer,first.render),session=bootstrap.session;
+  const original=$('board'),session=bootstrap.session;
+  const display=openHost?await openHost(original):await openSurface(original,dimension,renderer,first.render);
   onClose(()=>display.close?.());
+  // A third-party host delivers one-shot callbacks from its own scene clock. Its
+  // display and physics world live for this page, outside the QuickJS release transaction.
+  const requestFrame=openHost?display.requestFrame.bind(display):cb=>window.requestAnimationFrame(cb);
+  const cancelFrame=openHost?display.cancelFrame.bind(display):handle=>window.cancelAnimationFrame(handle);
   const board=display.board??original;
   bootstrap.surface=display.surface;
   bootstrap.stage='boot.engine';
@@ -74,13 +81,13 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     if(f.hud?.length&&!hud)throw Error('显示 HUD 需要 #game-hud 容器');
   }
   function stage(p,offer,f){
-    checkFrame(offer,f);display.stage(browserRender ? f : p.draw(f,display.surface));
+    checkFrame(offer,f);display.stage(drawsFrame?f:p.draw(f,display.surface));
   }
-  function stop(){if(raf!==null)cancelAnimationFrame(raf);raf=last=null;debt=0;}
+  function stop(){if(raf!==null)cancelFrame(raf);raf=last=null;debt=0;}
   function clock(){
     if(closed||fault||holding||document.hidden){stop();return;}
     if(!pendingFrame&&!inputHost.hasPending()&&frame?.phase!=='playing'){stop();return;}
-    if(raf===null&&!inFrame)raf=requestAnimationFrame(loop);
+    if(raf===null&&!inFrame)raf=requestFrame(loop);
   }
   function hold(){holding=true;stop();}
   function resume(){
@@ -104,7 +111,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   class DrawError extends Error {}
   function presentLive(f){
     checkFrame(active,f);
-    try{display.stage(browserRender?f:painter.draw(f,display.surface));display.present();}
+    try{display.stage(drawsFrame?f:painter.draw(f,display.surface));display.present();}
     catch(e){throw new DrawError(e.message,{cause:e});}
     syncFrame(f);
   }
@@ -120,7 +127,13 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
       if(f.phase==='playing'){
         const step=1000/60;debt+=last===null?0:Math.min(now-last,step*4);last=now;
         while(debt>=step&&f.phase==='playing'){
-          debt-=step;vm.tick(lane);f=vm.frame(lane);shouldPresent=true;
+          debt-=step;
+          // Only the live fixed step advances external physics. Shadow input/tick/view
+          // and all release/preview stage calls receive data and never touch this world.
+          if(openHost){
+            for(const fact of display.step(f,1/60))vm.key(lane,JSON.stringify(fact));
+          }
+          vm.tick(lane);f=vm.frame(lane);shouldPresent=true;
         }
       }
       // Only ordinary live draws are coalesced; boot, editor and validated releases still
@@ -223,7 +236,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   }
   function previewCanvas(f){
     const trial=vm.newPainter(active.paintSource);
-    try{stage(trial,active,f);}finally{trial.close();}
+    try{stage(trial,active,f);}finally{display.abort?.();trial.close();}
   }
   const detach=attach?.({vm,lane,session,board,available:()=>!closed&&!fault&&!releasePending,activeBundle:()=>active.bundle,
     hold:()=>{hold();return resume;},readFrame:()=>vm.frame(lane),preview:browserRender?previewThree:previewCanvas,render,freeze,enqueue});
@@ -304,7 +317,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   stream.addEventListener('input',e=>void inputHost.update(JSON.parse(e.data)));
   stream.onopen=()=>{$('network').textContent='热更新已连接';};stream.onerror=()=>{$('network').textContent='重连中 · 可继续玩';};
   document.addEventListener('visibilitychange',clock);onClose(()=>document.removeEventListener('visibilitychange',clock));
-  window.gameLab={inspect:()=>({frame:vm.frame(lane),surface:display.surface,input:inputHost.inspect(),...(browserRender?{render:display.inspect()}:{}),edition,bundle:active.bundle,revision:vm.revision(),mounts:vm.starts(),
+  window.gameLab={inspect:()=>({frame:vm.frame(lane),surface:display.surface,input:inputHost.inspect(),...(browserRender?{render:display.inspect()}:{}),...(openHost?{host:display.inspect()}:{}),edition,bundle:active.bundle,revision:vm.revision(),mounts:vm.starts(),
     sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),fault,latestReports:structuredClone(latestReports),reports:structuredClone(reports)})};
   onClose(()=>{delete window.gameLab;});
   const leave=e=>{if(!e.persisted){closed=true;close();}};

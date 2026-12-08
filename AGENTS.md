@@ -4,6 +4,8 @@
 
 - **新建普通 2D 游戏默认使用 Canvas 2D**，在 `renderer.mjs` 中用 QuickJS 生成绘图指令。仅当作者明确指定 Three.js 时才为 2D 选用它：`--dimension 2d --renderer three` 生成浏览器原生 Three.js 正交场景；`--dimension 3d` 默认生成浏览器原生 Three.js 透视场景。两种 Three.js 项目的画面都改 `render-scene.mjs`，`renderer.mjs` 只是场景包必需的帧格式与协议接口。原生画法是可信浏览器代码，其 DOM、全局或网络副作用不受热换事务回滚。上述规则不改动已有项目的快照；迭代时沿用作者选定的维度和渲染器。
 
+- 选择 Phaser 作为 2D 游戏引擎宿主时，使用 `npm run create:game -- ./games/<项目名> --host phaser`。Phaser Scene 提供帧回调，Arcade Physics 的实时步进产生碰撞事实，QuickJS 负责规则与 HUD。候选预检只校验帧，不触碰正在运行的物理世界。
+
 ## 新项目的热升级标准
 
 - **能力默认接好，策略由游戏定义。** 标准模板必须同时交付兼容引擎、输入/场景发布、Agent 迁移脚本入口、受限执行、预检、提交/保留旧局以及失败阶段；不得仅复制 WASM 或依靠重新开局冒充同局升级。

@@ -10,6 +10,7 @@
     "verify:adapters": "node framework/adapters/scene-edit/selfcheck.mjs && node framework/adapters/scene-edit/check-planner.mjs && node framework/adapters/resources/selfcheck.mjs",
     "verify:upgrade": "node tools/verify-release-note.mjs && node tools/verify-template-upgrade.mjs",
     "verify:three": "node tools/verify-three-upgrade.mjs",
+    "verify:phaser": "node tools/verify-phaser-upgrade.mjs",
     "verify:browser-render": "node tools/verify-browser-render.mjs"
   },
   "devDependencies": { "playwright": "1.64.0" }
