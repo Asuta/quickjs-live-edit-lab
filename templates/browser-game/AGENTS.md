@@ -3,6 +3,7 @@
 - 这是从标准模板生成的独立项目。用 `npm ci` 安装锁定依赖，用 `npm start` 启动。不要引用母仓库的相对路径，不要把具体游戏的实体或关卡写入 `runtime/`。
 - 本项目的维度为 `__GAME_DIMENSION__`，渲染器为 `__GAME_RENDERER__`。新建普通 2D 默认使用 Canvas 2D，在 `renderer.mjs` 用 QuickJS 生成绘图指令。仅当作者指定 Three.js 时才为 2D 选用它：`--dimension 2d --renderer three` 生成浏览器原生 Three.js 正交场景；`--dimension 3d` 默认生成浏览器原生 Three.js 透视场景。
 - 两种 Three.js 项目的画面都改 `render-scene.mjs`；`renderer.mjs` 仅保留场景包必需的帧格式与协议接口。原生模块是可信浏览器代码，不要依赖热换事务撤销其 DOM、全局或网络副作用。迭代时沿用作者选定的维度和渲染器，母仓库的模板更新不改变已生成项目的快照。
+- 新建 Three.js 项目的 `createScene` 保留骨架、相机与命名锚点。把常改对象放在 `renderParts` 引用的顶层工厂里，只改本部件的 group、资源及可克隆普通对象 `state`。用 `??=` 补充初值，格式变更时显式转换或抛错。编辑骨架会拒绝热换并保留旧图像。部件示例见 `README.md` 的「Three.js 项目的原生浏览器画法」。
 - 默认在 `game.mjs` 的 `bindings()` / `input()` 修改键位、组合键、长按与玩法，同时发布。`input.mjs` 是浏览器设备适配器，只传真实的按下/松开/指针/失焦等事实，不把物理键翻译成游戏动作。只有新增设备或事件来源才改适配器。`listeners.json` 可选增加显式画布绑定。不要为改键改 `main.mjs` 或运行时。
 - **玩法界面跟玩法一起发布。** 屏幕上的任务、分数、进度、键位提示和专属按钮默认写在 `game.mjs` 的 `view().hud` 数组中。组件使用稳定 `id`，删除项目即从当前局撤下；`input()` 按按钮 `id` 解释动作。`index.html` 和 `main.mjs` 只负责固定页面、通用操作和宿主接线。世界空间内的标记或仪表可交给现有 Canvas/Three.js 画法。只改 HUD 声明时走 `scene` 快改流程，格式见 `README.md` 的「随玩法热更新的 HUD」。
 - 新增持续动作须成对实现按下和松开；同一动作多输入源只在最后一个松开时释放。通过 `api.on` 登记 DOM 监听，并保留失焦、切到后台和热换时的 `clear`，避免动作卡住。

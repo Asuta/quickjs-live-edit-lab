@@ -1,5 +1,5 @@
-// Browser render modules are trusted, same-origin ESM (not a sandbox). Each factory gets a
-// fresh renderer, GPU context, ownership scope and detached drawing surface. No VM is exposed.
+// Browser render modules are trusted same-origin ESM. Legacy scenes use a private GPU per
+// candidate. Component edits retain the mounted scene, GPU and unaffected groups.
 import * as THREE from '/three/three.webgpu.js';
 
 const MAX_RESOURCES = 8192, PREPARE_MS = 45000;
@@ -83,8 +83,9 @@ async function openGPU(board, signal, requiredBackend) {
         if (!forceWebGL && !floatColor(gl)) throw Error('改用 WebGL 2 的 LDR 输出');
         renderer.debug.onShaderError = (g,p) => { throw Error(g.getProgramInfoLog(p) || 'WebGL 着色器链接失败'); };
       }
+      const isDeviceLost = () => lost || !!gl?.isContextLost();
       const check = () => {
-        signal.throwIfAborted(); if (lost || gl?.isContextLost()) throw Error('Three 图形设备已丢失');
+        if (isDeviceLost()) throw Error('Three 图形设备已丢失');
       };
       // Error scopes belong to this private device. A render() return alone doesn't mean the
       // submission was valid: collect the GPU's asynchronous errors for the work just issued.
@@ -108,7 +109,13 @@ async function openGPU(board, signal, requiredBackend) {
       }
       renderer.setSize(board.width, board.height, false);
       await cancellable(probe(() => renderer.render(new THREE.Scene(), new THREE.PerspectiveCamera())), signal);
-      check(); return {renderer, backend, check, checkSubmission, probe, dispose};
+      signal.throwIfAborted(); check();
+      let references = 1;
+      const gpu = {renderer, backend, isDeviceLost, check, checkSubmission, probe, contextId:++nextContext,
+        retain() { references++; return gpu; },
+        dispose() { if (--references === 0) dispose(); },
+      };
+      return gpu;
     } catch (e) { failure = e; gl ??= renderer?.backend?.gl; dispose(); signal.throwIfAborted(); }
   }
   if(requiredBackend)throw Error(`编辑预检无法取得活动后端 ${requiredBackend}：${detail(failure)}`,{cause:failure});
@@ -141,21 +148,34 @@ function frontBuffer(board) {
 }
 
 let nextContext = 0;
-async function prepare(board, dimension, hash, scope, allocate, requiredBackend) {
+async function prepare(board, dimension, offer, scope, allocate, requiredBackend, previous, sharedGPU) {
   const {signal,resources} = scope;
-  const {createScene} = await import(`/render/${hash}.mjs`);
+  const hash = version(offer), module = await import(`/render/${hash}.mjs`);
+  const manifest = offer.parts;
+  if (module.renderParts && !manifest && !module.createRenderRoot) throw Error('渲染服务未提供部件清单');
+  const createScene = manifest ? module.createRenderRoot ?? module.createScene : module.createScene;
   signal.throwIfAborted(); if (typeof createScene !== 'function') throw Error('浏览器画法缺少 createScene');
-  const gpu = await allocate(signal,requiredBackend);
+  const gpu = sharedGPU?.retain() ?? await allocate(signal,requiredBackend);
   resources.defer(gpu.dispose); // late GPU init after cancellation is also disposed
   const {renderer,backend} = gpu;
   const image = newCanvas(board), snapshot = image.getContext('2d', {alpha:false});
   if (!snapshot) throw Error('无法分配私有画面缓冲');
   resources.defer(() => { image.width = image.height = 1; });
-  const surface = Object.freeze({width:board.width,height:board.height,dimension,backend,protocol:1,contextId:++nextContext});
-  let instance;
+  const surface = Object.freeze({width:board.width,height:board.height,dimension,backend,protocol:1,contextId:gpu.contextId});
+  let instance, parts, createParts;
   await gpu.probe(async () => {
     instance = await createScene(Object.freeze({THREE,renderer,surface,resources,signal}));
     if (typeof instance?.dispose === 'function') resources.defer(() => instance.dispose());
+    if (manifest) {
+      const {createPartScene} = await import('/render-parts.mjs');
+      createParts = history => {
+        signal.throwIfAborted();
+        parts = createPartScene({THREE,surface,root:instance,owner,manifest,factories:module.renderParts,previous:history});
+        resources.defer(parts.close);
+      };
+      // A paired projection captures running history only after resource preparation and hold.
+      if (typeof previous !== 'function') createParts(previous);
+    }
   });
   signal.throwIfAborted();
   if (!instance?.scene?.isScene || !instance.camera?.isCamera || typeof instance.update !== 'function' ||
@@ -163,14 +183,24 @@ async function prepare(board, dimension, hash, scope, allocate, requiredBackend)
   let staged = false, firstFrame = true;
   function stage(frame, validateSubmission = false) {
     staged = false; gpu.check();
-    const result = instance.update(structuredClone(frame)); // never expose a mutable live player frame
+    if (createParts && !parts) {
+      createParts(previous());
+      previous = undefined;
+    }
+    const sample = structuredClone(frame);
+    const result = instance.update(sample);
     if (result?.then) { Promise.resolve(result).catch(()=>{}); throw Error('画法 update(frame) 不得异步'); }
+    parts?.update(sample, validateSubmission);
+    draw(validateSubmission);
+  }
+  function draw(validateSubmission) {
+    staged = false;
     gpu.check(); renderer.setRenderTarget(null); renderer.render(instance.scene, instance.camera); gpu.check();
     if (firstFrame || validateSubmission) gpu.checkSubmission();
     if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
     snapshot.drawImage(renderer.domElement, 0, 0); staged = true; firstFrame = false;
   }
-  return {hash,surface,stage,probe:gpu.probe,abort(){staged = false;},present(front) {
+  return {hash,surface,gpu,get parts(){return parts;},stage,draw,isDeviceLost:gpu.isDeviceLost,probe:gpu.probe,abort(){staged = false;},present(front) {
     gpu.check(); if (!staged) throw Error('没有通过预检的 Three 绘制帧');
     if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
     front.paint(image); staged = false; // never rerun user code to present a validated frame
@@ -191,13 +221,13 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
   function deadline(scope) { return setTimeout(() => scope.controller.abort(Error('浏览器画法准备超时')), PREPARE_MS); }
   const boot = owner(), timer = deadline(boot);
   try {
-    active = await cancellable(prepare(board,dimension,version(offer),boot,allocate), boot.signal);
+    active = await cancellable(prepare(board,dimension,offer,boot,allocate), boot.signal);
     front = frontBuffer(board);
   } catch (e) { boot.controller.abort(); throw e; } finally { clearTimeout(timer); }
 
-  // Publication ordering belongs to the player. Even a same-hash candidate must run the
-  // factory anew: validation can mutate arbitrary scene-local state in update() or render().
-  async function candidate(offer, signal, requiredBackend) {
+  // The player serializes publications and holds the final gameplay frame during validation.
+  // Editor previews and paired synthetic frames always run in a private scene.
+  async function candidate(offer, signal, requiredBackend, mode = 'render') {
     current(); signal?.throwIfAborted();
     const hash = version(offer);
     if(requiredBackend!==undefined&&!['webgpu','webgl2'].includes(requiredBackend))throw Error('编辑预检后端无效');
@@ -210,27 +240,58 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
     pending.add(scope); scope.signal.addEventListener('abort', unlink, {once:true});
     signal?.addEventListener('abort', cancel, {once:true});
     try {
-      const trial = await cancellable(prepare(board,dimension,hash,scope,allocate,requiredBackend), scope.signal);
+      const live = current();
+      // The editor requests its current hash and backend only; its probe always stays private.
+      const manifest = offer.parts ?? (hash === live.hash ? live.parts?.manifest : undefined);
+      const nextOffer = {...offer, parts:manifest};
+      const history = live.parts?.history();
+      const replaceLostDevice = live.isDeviceLost();
+      if (live.parts && !requiredBackend && (!manifest || manifest.root !== live.parts.manifest.root))
+        throw Error('持久场景骨架或部件协议已改变；本局保留原画面。可独立更新的对象请放入 renderParts');
+      let trial, samples, sampleScope;
+      const fullProjection = live.parts && !requiredBackend && (mode !== 'render' || replaceLostDevice);
+      if (live.parts && !requiredBackend && !fullProjection) {
+        const module = await cancellable(import(`/render/${hash}.mjs`), scope.signal);
+        const {partTrial} = await cancellable(import('/render-parts.mjs'), scope.signal);
+        trial = partTrial(live,hash,manifest,module.renderParts,scope.signal);
+        scope.resources.defer(trial.close);
+      } else {
+        // An updated gameplay projection can change every object's output. Stage an isolated
+        // graph, then install that same graph and its validated pixels, with no second update.
+        if (mode === 'paired' && manifest) {
+          const fresh = owner();
+          sampleScope = fresh;
+          scope.resources.defer(() => fresh.controller.abort());
+          samples = await cancellable(prepare(board,dimension,nextOffer,sampleScope,allocate,live.surface.backend),scope.signal);
+        }
+        const historyAtCapture = fullProjection ? () => live.parts.history() : history;
+        trial = await cancellable(prepare(board,dimension,nextOffer,scope,allocate,requiredBackend,historyAtCapture,
+          fullProjection && !replaceLostDevice ? live.gpu : undefined),scope.signal);
+      }
       scope.signal.throwIfAborted();
       let committed = false, validating = false, validated = false;
       function checkPending() {
         scope.signal.throwIfAborted(); if (committed) throw Error('浏览器画法候选已提交');
       }
-      return Object.freeze({hash, surface:trial.surface,
-        async validate(frame) {
+      return Object.freeze({hash, surface:trial.surface, local:!!trial.local, finalOnly:!!trial.local || !!fullProjection, get installed() { return committed || !!trial.installed; },
+        async validate(frame, final = true) {
           checkPending(); if (validating) throw Error('浏览器画法候选正在预检');
           validated = false; validating = true;
           try {
             // stage() snapshots the actual draw *before* yielding. Only that private image
             // becomes presentable, and only once asynchronous GPU checks have succeeded.
-            await cancellable(trial.probe(() => trial.stage(frame,true)), scope.signal);
-            scope.signal.throwIfAborted(); validated = true;
+            const target = !final && samples ? samples : trial;
+            if (final && sampleScope) { sampleScope.controller.abort(); samples = sampleScope = null; }
+            await cancellable(target.local ? target.validate(frame,final) : target.probe(() => target.stage(frame,true)), scope.signal);
+            scope.signal.throwIfAborted(); validated = final;
           } catch (e) { trial.abort(); throw e; } finally { validating = false; }
         },
         commit() {
           checkPending(); if (!validated) throw Error('浏览器画法候选没有通过预检的帧');
           trial.present(front);
-          const old = active; active = trial; committed = true; unlink(); old.close();
+          committed = true; unlink();
+          if (trial.local) scope.controller.abort();
+          else { const old = active; active = trial; old.close(); }
         },
         close() { if (!committed) scope.controller.abort(); }
       });
@@ -238,6 +299,6 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
   }
   function current() { if (closed) throw Error('浏览器画法宿主已关闭'); return active; }
   return {board,get surface(){return current().surface;},stage(frame){current().stage(frame);},present(){current().present(front);},
-    abort(){active?.abort();},candidate,inspect(){return {hash:active?.hash??null,contextId:active?.surface.contextId??null,backend:active?.surface.backend??null};},
+    abort(){active?.abort();},candidate,inspect(){return {hash:active?.hash??null,contextId:active?.surface.contextId??null,backend:active?.surface.backend??null,...(active?.parts?{parts:Object.keys(active.parts.manifest.entries)}:{})};},
     close(){if (closed) return; closed = true; for (const scope of pending) scope.controller.abort(); active.close(); active = null; front.close();}};
 }

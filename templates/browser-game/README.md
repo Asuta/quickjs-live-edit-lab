@@ -87,9 +87,37 @@ Remove-Item -LiteralPath .scene-hold
 
 Three.js 项目在开局前初始化 WebGPU 或 WebGL 2。两者均不可用时，页面会显示设备要求，回执为 `boot-error / boot.graphics`。Three.js 模块随项目的 npm 依赖安装，由本机开发服务器提供。
 
-在 `render-scene.mjs` 导出 `createScene({THREE, renderer, surface, resources, signal})`，返回 `{scene, camera, update(frame)}`。可在工厂中直接定义光源、雾或材质，用 `resources.own()` 登记待释放的几何体、材质与纹理。`update` 同步接收玩法帧的副本，可对同一帧重复执行。要体验画面热更，可在游戏暂停时修改方块材质颜色并保存，查看 `channel: render` 和 `stage: render.applied`；候选画法被拒绝时，`activeRenderHash` 仍指向旧模块。原生画法在浏览器主线程运行，仅用于受信任的项目代码；其 DOM、全局或网络副作用不在回滚范围内。
+起步模板的 `createScene({THREE, renderer, surface, resources, signal})` 创建持久的 `scene`、`camera` 和可选的命名锚点 `anchors`，返回 `{scene, camera, anchors, update(frame)}`。例如角色的锚点 `actor` 跟随玩法坐标，角色模型由 `player` 部件绘制。改灯光时只改 `createLamp`。提交后沿用当前 GPU 上下文、相机、角色模型和轨道资源。直接编辑持久骨架会收到拒绝回执，旧画面继续显示。把需要反复调整的对象放进部件。
 
-一起修改 `view()` 和读取该帧的浏览器画法时，用 `.scene-hold` 把两个文件作为一批保存。候选画法会在独立实例中校验新开局、试走以及当前局投影帧，再提交并呈现经过 GPU 校验的画面。页面回执的 `byChannel.game` 和 `byChannel.render` 分别显示两条通道的最近结果。若绘制在运行中抛错，保存修好的画法后即可继续原局。
+`renderParts` 的键是稳定的部件名，值引用同一文件内的顶层函数。可在模块顶层声明纯标量常量或扁平的标量数组、对象，通过固定下标或属性读取。静态导入应带绑定并指向服务器已映射的 JS 路径。同文件的顶层 helper 可直接调用，也可传给数组字面量的标准回调方法；其他对象上的回调用 `x => helper(x)` 明确依赖。把可变集合、材质、纹理放在工厂内。动态模块依赖、向外传递函数引用或写入顶层集合会被拒绝。下面的 `marker` 可以加进模板现有的导出表。它在 `actor` 上显示一个球，颜色取决于本局角色到过的最右位置。每个部件都有自己的 `group`、`resources` 和可克隆的普通对象 `state`。
+
+```js
+function createMarker({THREE, group, resources, state}) {
+  state.furthestX ??= 0;
+  if (!Number.isFinite(state.furthestX)) throw Error('不支持的 marker 历史位置');
+  const geometry = resources.own(new THREE.SphereGeometry(.12));
+  const material = resources.own(new THREE.MeshBasicMaterial());
+  const marker = new THREE.Mesh(geometry, material);
+  marker.position.y = .6;
+  group.add(marker);
+  return {parent: 'actor', update(frame) {
+    if (state.round !== frame.round) {
+      state.round = frame.round;
+      state.furthestX = frame.player.x;
+    }
+    state.furthestX = Math.max(state.furthestX, frame.player.x);
+    material.color.setHex(state.furthestX > 400 ? 0xffcc44 : 0xffffff);
+  }};
+}
+
+export const renderParts = {track: createTrack, player: createPlayer, lamp: createLamp, marker: createMarker};
+```
+
+- 更新同名部件时，工厂得到该部件历史数据的副本。用 `??=` 给新字段设初值。数据格式改变时，由工厂验证并转换旧值，或抛错拒绝升级。避免把 Three 对象或函数放进 `state`。`update(frame)` 同步运行，需允许重复收到同一帧。
+- 部件只改自己的 group、资源和 state。需要跟随其他位置时，返回 `parent` 指向根场景提供的锚点。用 `resources.own()` 登记几何体、材质、纹理，用 `resources.defer()` 登记其他清理。删除一个键可卸下对应部件。修改同文件的共享 helper 会更新引用它的部件。
+- 保存后查看 `byChannel.render` 的 `kind`、`stage` 和 `activeRenderHash`。候选校验或转换抛错时沿用旧局、旧部件和旧画面。DOM、全局变量、网络请求等浏览器副作用由可信作者自行管理。旧式只导出 `createScene` 的模块仍按整场景替换，实例闭包和 GPU 资源随实例重建。
+
+一起修改 `view()` 和读取该帧的浏览器画法时，用 `.scene-hold` 把两个文件作为一批保存。发布玩法时，开局和试走使用独立场景与初始历史。资源就绪后，宿主短暂暂停，复制此刻各部件的 `state`，用独立的完整场景绘制当前局投影。GPU 校验通过后，直接呈现这张图并接管后续帧。需要跨玩法发布或设备恢复延续的数据应放入部件 `state`，骨架和工厂闭包会重新创建。只改画法的正常局部更新仍沿用骨架和无关部件。若保留的对象有自定义 `onBeforeRender` 等绘制钩子，局部预检会在调用钩子前拒绝发布。核对 `byChannel.game` 和 `byChannel.render` 可确认两个版本是否一起生效。
 
 ## 数据版本和失败保留
 

@@ -66,7 +66,7 @@ async function main(args){
   await mkdir(dirname(target),{recursive:true});await mkdir(target); // Never merge with another project.
   const runtime=join(target,'runtime');
   await cp(join(fw,'runtime'),runtime,{recursive:true,force:false,errorOnExist:true,
-    filter:src=>three||basename(src)!=='browser-render-host.mjs'});
+    filter:src=>three||!['browser-render-host.mjs','render-parts.mjs'].includes(basename(src))});
   await mkdir(join(runtime,'engine'));
   const write=(f,text)=>writeFile(join(target,f),text,{flag:'wx'});
   await Promise.all([

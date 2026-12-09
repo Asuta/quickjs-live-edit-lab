@@ -11,6 +11,8 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
 import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
+import {verifyRenderParts} from './verify-render-parts.mjs';
+import {verifyRenderRecovery} from './verify-render-recovery.mjs';
 
 if(!process.env.npm_execpath)throw Error('请使用 npm run verify:three 执行验收');
 const root=fileURLToPath(new URL('../',import.meta.url));
@@ -61,7 +63,7 @@ async function open({url},mode,dimension){
     const original=HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext=function(kind,...args){
       if(mode==='none'&&['webgpu','webgl','experimental-webgl','webgl2'].includes(kind))return null;
-      const ctx=original.call(this,kind,...args);if(ctx)window.gateContexts.push({canvas:this,kind});return ctx;
+      const ctx=original.call(this,kind,...args);if(ctx)window.gateContexts.push({canvas:this,kind,ctx});return ctx;
     };
   },mode);
   await page.goto(url);
@@ -117,9 +119,28 @@ function variant(starter,cameraType,reject=false){
     }};
   }\n`;
 }
-async function publish(project,name,source){
+async function publish(project,name,source,game){
   const hold=path.join(project.dir,'.scene-hold');await writeFile(hold,'',{flag:'wx'});
-  try{await writeFile(path.join(project.dir,name),source);}finally{assert.equal(await realpath(hold),hold);await rm(hold);}
+  try{
+    if(game!==undefined)await writeFile(path.join(project.dir,'game.mjs'),game);
+    await writeFile(path.join(project.dir,name),source);
+  }finally{assert.equal(await realpath(hold),hold);await rm(hold);}
+}
+// A fresh page boots this legacy whole-scene wrapper for the existing replacement tests.
+// Use the same generated geometry, camera and materials on both sides of the visual comparison.
+function legacyStarter(source){
+  return source.replace('export function createScene(', 'function createRoot(')
+    .replace('export const renderParts =', 'const parts =') + `
+export function createScene(ctx) {
+  const root = createRoot(ctx);
+  const partsToUpdate = Object.values(parts).map(factory => {
+    const group = new ctx.THREE.Group();
+    const part = factory({...ctx, group, state:{}});
+    (part.parent ? root.anchors[part.parent] : root.scene).add(group);
+    return part;
+  });
+  return {...root, update(frame) { root.update(frame); for(const part of partsToUpdate)part.update(frame); }};
+}`;
 }
 async function swap(project,pages,source,kind,stage){
   const before=await Promise.all(pages.map(inspect)),offered=hash(source);
@@ -172,7 +193,8 @@ function assertPlayerVisible(picture,frame,dimension){
   }
 }
 async function verifyThree(project,dimension,cameraType){
-  const starter=hash(await readFile(path.join(project.dir,'render-scene.mjs')));
+  const starterSource=await readFile(path.join(project.dir,'render-scene.mjs'),'utf8');
+  const gameSource=await readFile(path.join(project.dir,'game.mjs'),'utf8');
   const backends=['webgpu','webgl2'],pages=[],lanes=[],before=[];
   for(const backend of backends){
     const p=await open(project,backend,dimension);pages.push(p);
@@ -182,6 +204,21 @@ async function verifyThree(project,dimension,cameraType){
         assertPlayerVisible(await pixels(p),frame,dimension);
       }
     }
+    const lane=await moveAndPause(p,320);assert.equal(lane.render.hash,hash(starterSource));
+    assertPlayerVisible(await pixels(p),lane.frame,dimension);
+  }
+  await verifyRenderParts({project,pages,dimension,starter:starterSource,inspect,publish,hash,pixels,gameSource});
+  const legacy=legacyStarter(starterSource),starter=hash(legacy);
+  await publish(project,'render-scene.mjs',legacy,gameSource);
+  // Removing renderParts from an active parts scene is a rejected skeleton change.
+  for(const p of pages){
+    await p.waitForFunction(expected=>window.gameLab.inspect().latestReports.render?.renderHash===expected,starter);
+    assert.equal((await inspect(p)).latestReports.render.kind,'retained');
+    await p.close();
+  }
+  pages.length=0;
+  for(const backend of backends){
+    const p=await open(project,backend,dimension);pages.push(p);
     const lane=await moveAndPause(p,320);assert.equal(lane.render.hash,starter);lanes.push(lane);
     const picture=await pixels(p);assertPlayerVisible(picture,lane.frame,dimension);before.push(picture);
   }
@@ -225,10 +262,14 @@ try{
   console.log(`Chromium ${browser.version()} (${executablePath})`);
   const defaultGame=await generate('default',[],false);
   const spatial=await generate('spatial',['--dimension','3d'],true);
+  const fingerprints=spawnSync(process.execPath,['tools/verify-render-fingerprints.mjs',spatial.dir],{cwd:root,env,stdio:'inherit'});
+  if(fingerprints.error)throw fingerprints.error;
+  assert.equal(fingerprints.status,0,'render part fingerprint/publication gate');
   const flat=await generate('flat',['--dimension','2d','--renderer','three'],true);
   const canvas=await open(defaultGame,'canvas2d','2d');await canvas.close();console.log('PASS default: Canvas2D, no installed/locked/requested Three dependency');
   const missing=await open(spatial,'none','3d');await missing.close();console.log('PASS neither API: boot.graphics, visible support notice, reported mounts=0, no game or input');
   await verifyFramePacing(browser,spatial,'3d');
+  await verifyRenderRecovery({project:spatial,open,publish,hash});
   await verifyThree(spatial,'3d','PerspectiveCamera');await verifyThree(flat,'2d','OrthographicCamera');
 }finally{
   try{await browser?.close();}finally{

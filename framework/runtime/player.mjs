@@ -273,10 +273,10 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     try{
       await applyRelease({offer,active,vm,lane,engine,owned,painter,catalog,activeDeclaration,isCurrent:current,
         prepareDisplay:browserRender?async()=>{
-          graphics=await display.candidate(renderOffer,signal);
+          graphics=await display.candidate(renderOffer,signal,undefined,'paired');
           if(current())hold();
         }:undefined,
-        stageFrame:browserRender?(p,target,f)=>{checkFrame(target,f);return graphics.validate(f);}:stage,
+        stageFrame:browserRender?(p,target,f,final)=>{checkFrame(target,f);return graphics.validate(f,final);}:stage,
         present(f){
           try{if(graphics)graphics.commit();else display.present();}
           catch(e){throw new DrawError(e,f);}
@@ -340,18 +340,23 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
       }
       let graphics,f,installed=false,stage='render.prepare';
       try{
-        graphics=await display.candidate(offer,signal);stage='render.preflight';
-        const sample=vm.frame(lane);checkFrame(active,sample);await graphics.validate(sample);signal.throwIfAborted();
+        graphics=await display.candidate(offer,signal,undefined,fault==='render'?'recover':'render');stage='render.preflight';
+        if(!graphics.finalOnly){const sample=vm.frame(lane);checkFrame(active,sample);await graphics.validate(sample);signal.throwIfAborted();}
         // Stop only for the final sample. No VM ticks, input or editor writes can invalidate
         // the exact bitmap while the WebGPU validation scopes are settling.
-        hold();f=vm.frame(lane);checkFrame(active,f);await graphics.validate(f);signal.throwIfAborted();
-        graphics.commit();installed=true;
+        hold();
+        // A paused input frame may still be waiting for rAF. Bring retained objects and the
+        // camera to that accepted frame before drawing a replacement part against them.
+        if(graphics.local&&pendingFrame&&!fault)presentLive(pendingFrame);
+        f=vm.frame(lane);checkFrame(active,f);await graphics.validate(f);signal.throwIfAborted();
+        stage='render.present';graphics.commit();installed=true;
         if(fault==='render')fault=null;
         syncFrame(f);resumed();report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);
         if(previousHash!==offer.hash)releaseFeed.add(releaseLabels.paintHash);
       }catch(e){
         if(!signal.aborted){
-          if(installed)freeze(e,'publish.render.present');
+          installed ||= !!graphics?.installed;
+          if(installed)freeze(new DrawError(e,f),'publish.render.present');
           report({kind:installed?'installed-error':'retained',stage,detail:String(e.message??e)},f??frame);
         }
       }finally{graphics?.close();}

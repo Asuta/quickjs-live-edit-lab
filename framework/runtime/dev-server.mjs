@@ -3,6 +3,7 @@ import {open,readFile,stat} from 'node:fs/promises';
 import {constants,watch,watchFile,unwatchFile} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {readPublication,readSource,sourceHash as digest,sceneBundleHash} from './publication.mjs';
+import {renderPartFingerprints} from './render-fingerprints.mjs';
 import {openFaultHistory,validSession} from './fault-history.mjs';
 import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note.mjs';
 
@@ -40,7 +41,8 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   const notes=channels.map(channel=>releaseNoteFile(here,channel));
   const [takeSceneNote,takeInputNote]=await Promise.all(channels.map(channel=>createNoteConsumer(here,channel)));
   const optional=new Set(notes),filesToScan=[...sources,...notes];
-  const readForPublication=file=>optional.has(file)?readReleaseNote(file):readSource(file,file===inputFile||file===migrationFile||file===renderFile);
+  const readForPublication=file=>optional.has(file)?readReleaseNote(file):readSource(file,file===inputFile||file===migrationFile||file===renderFile,
+    file===renderFile?1024*1024:undefined);
   let inputOffer,renderOffer,writeGeneration=0;
   function valueOf(result){if(result.status==='rejected')throw result.reason;return result.value;}
   // Called only after the entire batch is stable. Validation/installation has no await gap.
@@ -69,25 +71,29 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   // re-exports must name JS routes from the server allowlist (e.g. /three/three.webgpu.js).
   // Linking, dynamic imports and startup failures are still the browser host's responsibility.
   function refreshRender(result){
-    let hash,error;
+    let hash,error,parts;
     try{
       const source=valueOf(result);hash=digest(source);
-      if(!renderSnapshots.has(hash)){
+      let snapshot=renderSnapshots.get(hash);
+      if(!snapshot){
         // A rejected save is polled just like a good one. Don't repeatedly parse unchanged bytes.
         if(renderOffer?.hash===hash&&renderOffer.error)return;
-        for(const n of ast(source).body){
+        const parsed=ast(source);
+        for(const n of parsed.body){
           if(!n.source)continue;
           const url=n.source.value;
           if(!url.startsWith('/')||url.startsWith('//')||!files.get(url)?.[1].startsWith('text/javascript;'))
             throw Error(`浏览器画法只支持已映射的站内绝对 JS 模块路径：${url}`);
         }
-      }else if(renderSnapshots.get(hash)!==source){throw Error('浏览器画法版本哈希冲突');}
+        snapshot={source,parts:renderPartFingerprints(source,parsed)};
+      }else if(snapshot.source!==source){throw Error('浏览器画法版本哈希冲突');}
+      parts=snapshot.parts;
       if(renderOffer?.hash!==hash||renderOffer.error){
-        renderSnapshots.delete(hash);renderSnapshots.set(hash,source);
+        renderSnapshots.delete(hash);renderSnapshots.set(hash,snapshot);
       }
     }catch(e){error=e.message;hash??=digest(`render-error:${error}`);}
     if(renderOffer?.hash===hash&&renderOffer.error===error)return;
-    renderOffer=error?{hash,error}:{hash};
+    renderOffer=error?{hash,error}:parts?{hash,parts}:{hash};
     for(const res of subscribers)send(res,renderEvent(renderOffer));
   }
   const phases=new Set(['boot','boot-error','paint','direct','migrated','synced','retained','installed-error']);
@@ -193,7 +199,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   }
 
   const policyAsset=migration?{'/migration-host.mjs':'runtime/migration-host.mjs'}:{};
-  const renderAsset=renderFile?{'/browser-render-host.mjs':'runtime/browser-render-host.mjs'}:{};
+  const renderAsset=renderFile?{'/browser-render-host.mjs':'runtime/browser-render-host.mjs','/render-parts.mjs':'runtime/render-parts.mjs'}:{};
   const files=new Map(Object.entries({...browserGameAssets,...policyAsset,...renderAsset,...staticFiles}).map(([route,name])=>{
     const file=new URL(name,here),type=contentTypes[file.pathname.split('.').pop()]??'application/octet-stream';
     return [route,[file,type]];
@@ -250,7 +256,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
           const version=/^\/render\/([0-9a-f]{16})\.mjs$/.exec(path)?.[1];
           if(!renderSnapshots.has(version)){json(res,{error:'not found'},404);return;}
           res.writeHead(200,{'Content-Type':contentTypes.mjs,'Cache-Control':'private, max-age=31536000, immutable'});
-          res.end(renderSnapshots.get(version));return;
+          res.end(renderSnapshots.get(version).source);return;
         }
         if(path==='/style.css'){
           const version=new URL(req.url,origin).searchParams.get('__style_snapshot');

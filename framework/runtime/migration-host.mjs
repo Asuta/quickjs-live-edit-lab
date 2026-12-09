@@ -111,14 +111,14 @@ export async function applyRelease({offer,active,vm,lane,engine,owned,painter,ca
     }else if(paintChanged)kind='paint';
     if(gameChanged||paintChanged){stage='preflight.renderer';trial=vm.newPainter(offer.paintSource);}
     if(gameChanged){
-      stage='preflight.sample';const initialDraw=stageFrame(trial,offer,targetFrame);
+      stage='preflight.sample';const initialDraw=stageFrame(trial,offer,targetFrame,false);
       if(initialDraw){await initialDraw;if(!isCurrent())return;}
       shadow.key(probe,'toggle');shadow.tick(probe);const sample=shadow.frame(probe);
-      sameDeclaration(sample,targetDecl);const sampleDraw=stageFrame(trial,offer,sample);
+      sameDeclaration(sample,targetDecl);const sampleDraw=stageFrame(trial,offer,sample,false);
       if(sampleDraw){await sampleDraw;if(!isCurrent())return;}
       stage='preflight.project';next=shadow.projectView(probe,vm.preparedViewData(lane));sameDeclaration(next,targetDecl);
     }
-    stage='preflight.paint';const projectedDraw=stageFrame(trial??painter,offer,next);
+    stage='preflight.paint';const projectedDraw=stageFrame(trial??painter,offer,next,true);
     if(projectedDraw){await projectedDraw;if(!isCurrent())return;}
     stage='commit.native';if(prepared){vm.commit(rev);prepared=false;}
     // From this point on there is no rollback: even a listener/presentation failure must not say retained.

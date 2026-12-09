@@ -38,11 +38,13 @@ Three.js 项目使用本地安装的锁定版本。浏览器在开局前尝试 W
 
 ### 同一局热换原生 Three.js 场景
 
-在生成项目的 `render-scene.mjs` 中直接使用 Three.js 的光源、雾、材质和几何体。只改这个模块时，保存即在独立的 `render` 通道发布，页面显示默认变更提示，不运行 `release-note.mjs scene`。同时改玩法帧和读取它的画法时，用 `.scene-hold` 一起发布；`scene` 发布说明只绑定场景包。浏览器在独立画法实例里试画候选帧，通过最终帧的 GPU 校验后，才提交并呈现该帧。独立更换画法也使用这一校验。若旧画法运行中抛错，修复画法后，宿主会恢复原局的输入和时钟，并刷新仪表。
+在生成项目的 `render-scene.mjs` 中直接使用 Three.js 的光源、雾、材质和几何体。只改这个模块时，保存即在独立的 `render` 通道发布，页面显示默认变更提示，不运行 `release-note.mjs scene`。同时改玩法帧和读取它的画法时，用 `.scene-hold` 一起发布；`scene` 发布说明只绑定场景包。宿主先校验候选帧和 GPU 绘制，通过后再呈现。若旧画法运行中抛错，修复画法后，宿主会恢复原局的输入和时钟，并刷新仪表。
 
 页面回执的 `byChannel.game` 和 `byChannel.render` 分别保留最近一次结果。`/status` 的 `reports` 可按会话和通道查询，未标通道的记录属于玩法。`render.hash` 是服务器发布的画法版本，回执的 `activeRenderHash` 是页面实际使用的版本。
 
-模块导出 `createScene({THREE, renderer, surface, resources, signal})`，可以异步准备资源，返回 `{scene, camera, update(frame), dispose?}`。`update` 同步接收玩法帧的副本，可能对同一帧执行多次。用 `resources.own()` 登记可释放的资源，或用 `resources.defer()` 登记清理函数。宿主驱动时钟并呈现画面。原生模块是可信的浏览器项目代码；它直接产生的 DOM、全局或网络副作用不在回滚范围。粒子和镜头平滑等实例内历史随实例重建。哈希跟踪入口文件，固定路径的辅助模块仍遵循浏览器模块缓存规则。
+新建 Three.js 项目将 `scene`、`camera` 和命名锚点保存在 `createScene` 骨架中，用 `export const renderParts = {track: createTrack, player: createPlayer, lamp: createLamp}` 声明独立部件。改灯光沿用同一 GPU 上下文和已有角色模型。改同名部件时，它的工厂接收历史 `state` 的副本，可验证、转换或拒绝数据。共享 helper 的更改会影响使用它的部件。直接编辑持久骨架会拒绝热换并保留旧画面，常改对象应放进部件。完整示例见[生成项目的部件说明](<templates/browser-game/README.md#threejs-项目的原生浏览器画法>)。
+
+旧式只导出 `createScene({THREE, renderer, surface, resources, signal})` 的模块仍可整场景热换，实例内的历史随实例重建。原生模块直接产生的 DOM、全局或网络副作用不在回滚范围。
 
 开发服务器在 `/status` 同时返回各会话的发布回执和运行时故障摘要。`/faults` 提供触发阶段、当时的版本、键码（如适用）、原始堆栈及恢复记录。查询和本地历史保留规则见[模板说明](<templates/browser-game/README.md#查游戏运行时错误>)。
 
@@ -87,6 +89,6 @@ npm run verify:three
 npm run verify:browser-render
 ```
 
-也可用 `CHROMIUM_PATH` 指定本机 Chromium。发布验收会安装临时项目自己的锁定依赖，验证同局改键与改速度、拒绝保留、合法迁移、新开局不重放；不依赖旧游戏、私有 `node_modules` 或编译缓存。日常改游戏只看热更回执，手感由开发者试玩。
+也可用 `CHROMIUM_PATH` 指定本机 Chromium。`verify:three` 在生成的 2D Three 与 3D 项目上，分别使用 WebGPU 和 WebGL 2 核对部件工厂执行次数、原对象和 GPU 上下文、尾流历史，以及失败后的画面像素。`verify:browser-render` 覆盖整场景画法的异步预检、配对发布及 GPU 错误。发布验收会安装临时项目自己的锁定依赖，验证同局改键与改速度、拒绝保留、合法迁移、新开局不重放；不依赖旧游戏、私有 `node_modules` 或编译缓存。日常改游戏只看热更回执，手感由开发者试玩。
 
 引擎使用 [QuickJS-ng](https://github.com/quickjs-ng/quickjs) 和固定的 [上游 live-edit 补丁](https://github.com/denoland/v8x/commit/3a8c46267dc59aef3b5e6c0c9fb37a227b5c0270)。依赖源码保存在 [vendor](<vendor/>)，不依赖外部游戏代码。
