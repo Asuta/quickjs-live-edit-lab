@@ -123,11 +123,30 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
     for (const key of ['track','player','trail']) assert.deepEqual(value.live[key],old.live[key],key);
     assert.equal(value.live.player.parent,value.live.trail.parent);
   }
-  const comment = lamp + '\n// Publication with unchanged factories.\n';
+  let comment = lamp + '\n// Publication with unchanged factories. 测试🌊';
+  if (dimension === '3d') comment += 'x'.repeat(1024 * 1024 - Buffer.byteLength(comment));
   await release(comment);
   assert.deepEqual(await trace(), afterLight, 'module-only save must preserve all objects and resources');
+  if (dimension === '3d') {
+    const before = await states(), shown = await pictures();
+    await publish(project, 'render-scene.mjs', comment + 'x');
+    for (const [i, page] of pages.entries()) {
+      const old = before[i], previous = old.latestReports.render;
+      await page.waitForFunction(seq => window.gameLab.inspect().latestReports.render.receiptSequence > seq,
+        previous.receiptSequence, {timeout:30000});
+      const now = await inspect(page), report = now.latestReports.render;
+      const offer = await fetch(project.url + 'render').then(r => r.json());
+      assert.match(offer.error, /render-scene\.mjs.*1048577\s*\/\s*1048576/);
+      assert.equal(report.session, previous.session); assert.equal(report.renderHash, offer.hash);
+      assert.equal(report.kind, 'retained'); assert.equal(report.stage, 'render.prepare');
+      assert.ok(report.detail.includes(offer.error)); assert.equal(report.activeRenderHash, hash(comment));
+      for (const key of ['frame','render','bundle','edition','revision','mounts','input','fault']) assert.deepEqual(now[key], old[key], key);
+      assert.ok(now.sameBody && now.sameCallbacks); assert.deepEqual(now.latestReports.game, old.latestReports.game);
+    }
+    assert.deepEqual(await trace(), afterLight); assert.deepEqual(await pictures(), shown);
+  }
 
-  const trail = replace(comment, '0xff3377','0x77ff33');
+  const trail = replace(lamp, '0xff3377','0x77ff33');
   await release(trail);
   const renewed = await trace();
   for (const [i, value] of renewed.entries()) {

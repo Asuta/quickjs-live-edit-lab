@@ -1,15 +1,15 @@
 {
   "abi": 1,
-  "sha256": "e78263a423b6f4443d5e1d958125d4557a0057f1ccb599d2735bb3b7ba7bf3e8",
-  "version": "1.0.2",
+  "sha256": "36a81cf2883f89721ba725121bd62baecef154a2e7a6bfe45c23b4955fbfce49",
+  "version": "1.1.0",
   "artifacts": {
     "engine.wasm": {
-      "sha256": "e78263a423b6f4443d5e1d958125d4557a0057f1ccb599d2735bb3b7ba7bf3e8",
-      "bytes": 1110743
+      "sha256": "36a81cf2883f89721ba725121bd62baecef154a2e7a6bfe45c23b4955fbfce49",
+      "bytes": 1114665
     },
     "private-binding.wasm": {
-      "sha256": "06cb92b15d9eb05d03801ab12cf1b0d02259d9a84c66616a002d0d84a30a33a7",
-      "bytes": 1054154
+      "sha256": "5489650ced7792b2b00e45d1ba81700fa0679bc11505d7523489082c7c73a92b",
+      "bytes": 1054556
     }
   },
   "toolchain": {

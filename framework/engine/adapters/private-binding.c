@@ -5,7 +5,7 @@
 #include "../native/lexical.inc"
 #include "initializer.inc"
 int boot(const char *source) {
-    if(rt) return -1; rt=JS_NewRuntime(); cx=JS_NewContext(rt);
+    if(rt || !source_fits(strlen(source))) return -1; rt=JS_NewRuntime(); cx=JS_NewContext(rt);
     JS_SetMemoryLimit(rt,32*1024*1024); JS_SetMaxStackSize(rt,256*1024);
     JSValue mod=JS_Eval(cx,source,strlen(source),"game.mjs",JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
     if(JS_IsException(mod)){capture_error();return -2;}
@@ -89,7 +89,8 @@ static int make_shape(Shape *m,BC *a,BC *b,BC *pa,BC *pb,JSAtom want,JSAtom anch
 // 0 committed; 1 stale; 2 incompatible; 3 ownership; 4 script failure; 5 allocation/compile.
 static int migrate_kind(int expected,const char *source,const char *name,const char *agent,int array){
     if(expected!=revision){snprintf(output,sizeof output,"stale generation %d (live %d)",expected,revision);return 1;}
-    if(!count||!cx||rt->current_stack_frame||strlen(source)>65536||strlen(agent)>8192||!strlen(name)||strlen(name)>40){snprintf(output,sizeof output,"not a quiescent, populated supported session");return 2;}
+    if(!source_fits(strlen(source)))return 2;
+    if(!count||!cx||rt->current_stack_frame||strlen(agent)>8192||!strlen(name)||strlen(name)>40){snprintf(output,sizeof output,"not a quiescent, populated supported session");return 2;}
     int rc=2, nf=0,nlive=0; Shape shapes[MAX_FNS]={0};Live live[MAX_LIVE]={0};JSVarRef *anchors[16]={0},*added[16]={0};int use[16]={0};int32_t score[16];
     JSValue newmod=JS_UNDEFINED,newbase=JS_UNDEFINED; JSAtom want=JS_NewAtom(cx,name),anchor=JS_NewAtom(cx,"score"),factory_name=JS_NewAtom(cx,"startGame");char path[64];snprintf(path,sizeof path,"startGame/%s",name);
 #define FAIL(code,msg) do{rc=(code);snprintf(output,sizeof output,"%s",(msg));goto done;}while(0)
@@ -142,7 +143,7 @@ int binding_open(const char *label) { return open_held(label); }
 int binding_boot(const char *src){return boot(src);}
 int binding_patch(int expected, const char *source) {
     if (!cx || expected != revision || !count) { snprintf(output,sizeof output,"stale generation or empty session"); return 1; }
-    if (strlen(source)>65536) { snprintf(output,sizeof output,"candidate too large"); return 2; }
+    if (!source_fits(strlen(source))) return 2;
     int code=patch_game(source);
     if (!code) revision++;
     if (code>=0) snprintf(output,sizeof output,"bytecode edit: %s",code==0?"applied":code==1?"active frame":"incompatible layout");

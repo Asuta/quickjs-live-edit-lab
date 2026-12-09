@@ -1,0 +1,8 @@
+#ifndef GAME_BYTE_LIMITS_H
+#define GAME_BYTE_LIMITS_H
+
+#define GAME_SOURCE_BYTES  (1024u * 1024u)
+#define GAME_CAPTURE_BYTES (1024u * 1024u)
+#define GAME_FRAME_BYTES   (1024u * 1024u)
+
+#endif

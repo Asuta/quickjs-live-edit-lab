@@ -27,6 +27,32 @@ const counter=step=>`export function startGame(id) {
   return {tick,input,view};
 }`;
 const modules=source=>[{file:'counter.mjs',source,plainGame:true}];
+
+// Exercise the byte boundary independently of the publisher, including direct bridge callers.
+{
+  const limit=1024*1024, atLimit=(source,limitBytes)=>{
+    const prefix=source+'\n// 海';
+    return prefix+'x'.repeat(limitBytes-Buffer.byteLength(prefix));
+  };
+  const initial=atLimit(counter(2),limit), next=atLimit(counter(3),limit), over=next+'x';
+  const tooLarge=/1048577\s*\/\s*1048576/;
+  await assert.rejects(createEngine(main,modules(over)),tooLarge);
+  await assert.rejects(createPrivateBinding(optional,over),tooLarge);
+  const standard=await createEngine(main,modules(initial));
+  const privateVm=await createPrivateBinding(optional,initial);
+  try {
+    const lane=standard.open('A'), privateLane=privateVm.open('A');
+    standard.tick(lane);privateVm.tick(privateLane);
+    assert.throws(()=>standard.candidate(over),tooLarge);
+    assert.ok(standard.candidate(next)>=0);
+    for(const result of [privateVm.patch(over),privateVm.apply(over,'() => 0','extra')]){
+      assert.equal(result.code,2);assert.match(result.detail,tooLarge);
+    }
+    const patch=privateVm.patch(next);assert.equal(patch.code,0,patch.detail);
+    assert.equal(privateVm.view(privateLane).score,2);assert.equal(standard.frame(lane).score,2);
+  } finally {standard.close();privateVm.close();}
+  console.log('module sources: exact 1 MiB UTF-8 accepted, one extra byte rejected by both engines, old lanes retained');
+}
 const vm=await createEngine(main,modules(counter(2))), shadow=await createEngine(main,modules(counter(5)),{shadow:true});
 const rows=(...patches)=>patches.map(statePatch=>({points:null,shield:null,statePatch}));
 try {

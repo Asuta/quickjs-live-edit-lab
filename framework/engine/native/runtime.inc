@@ -1,6 +1,7 @@
 // QuickJS is compiled in this translation unit: live editing requires its private bytecode and GC layout.
 #include "quickjs.c"
 #include "live-edit.inc"
+#include "limits.h"
 
 static JSRuntime *rt;
 static JSContext *cx;
@@ -8,6 +9,12 @@ static JSValue baseline, factory;
 static struct { JSValue game, original_tick; } lanes[16];
 static int count;
 static char output[2048];
+
+static bool source_fits(size_t bytes) {
+    if (bytes <= GAME_SOURCE_BYTES) return true;
+    snprintf(output, sizeof output, "module source: %zu / %u bytes", bytes, GAME_SOURCE_BYTES);
+    return false;
+}
 
 static int capture_exception(JSContext *context, const char *prefix) {
     JSValue error = JS_GetException(context);

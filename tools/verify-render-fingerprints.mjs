@@ -9,7 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {test} from 'node:test';
 import {startDevServer} from '../framework/runtime/dev-server.mjs';
-import {readSource, sourceHash} from '../framework/runtime/publication.mjs';
+import {sourceHash} from '../framework/runtime/publication.mjs';
 import {renderPartFingerprints} from '../framework/runtime/render-fingerprints.mjs';
 
 const project = process.argv[2] ?? fileURLToPath(new URL('../templates/browser-game/', import.meta.url));
@@ -102,7 +102,7 @@ test('rejects ambiguous top-level effects, shared state, dynamic dependencies an
     assert.throws(() => analyze(bad), /renderParts/);
 });
 
-test('HTTP offers, immutable bytes, rejection, A→B→A, reconnect and render-only size limit', async () => {
+test('HTTP offers, immutable bytes, rejection, A→B→A, reconnect and 1 MiB module limits', async () => {
   const parent = await realpath(tmpdir()), dir = await mkdtemp(path.join(parent, 'qjs-parts-'));
   const file = name => path.join(dir, name);
   let server;
@@ -118,16 +118,18 @@ test('HTTP offers, immutable bytes, rejection, A→B→A, reconnect and render-o
     if (!server.listening) await once(server, 'listening');
     const url = `http://127.0.0.1:${server.address().port}`;
     const get = async route => (await fetch(url + route)).json();
-    const publish = async text => {
-      await writeFile(file('render-scene.mjs'), text);
-      const hash = sourceHash(text);
-      for (let i = 0; i < 150; ++i) {
-        const offer = await get('/render');
-        if (offer.hash === hash) return offer;
-        await delay(40);
-      }
-      assert.fail(`missing render offer ${hash}`);
-    };
+    async function publishModule(name, text, channel, rejectsSize = false) {
+      const hash = sourceHash(text), deadline = Date.now() + 20000;
+      await writeFile(file(name), text);
+      do {
+        const offer = channel === 'render' ? await get('/render') : (await get('/status')).input;
+        // A failed read can identify the rejected offer by its diagnostic hash.
+        if (rejectsSize ? offer.error?.includes(name) : offer.hash === hash) return offer;
+        await delay(60);
+      } while (Date.now() < deadline);
+      assert.fail(`missing ${channel} ${rejectsSize ? 'size rejection' : 'offer ' + hash}`);
+    }
+    const publish = text => publishModule('render-scene.mjs', text, 'render');
     const first = await get('/render');
     assert.deepEqual(first, {hash:sourceHash(source), parts:analyze(source)});
     assert.deepEqual((await get('/scene')).render, first);
@@ -135,11 +137,32 @@ test('HTTP offers, immutable bytes, rejection, A→B→A, reconnect and render-o
     const asset = await fetch(url + '/render-parts.mjs');
     assert.equal(asset.status, 200); assert.match(asset.headers.get('content-type'), /javascript/);
     assert.equal(await asset.text(), fixture['runtime/render-parts.mjs']);
-    const longSource = source.replace('gain = 3', 'gain = 5') + '\n//' + 'x'.repeat(65536);
-    const updated = await publish(longSource);
+    const limit = 1024 * 1024;
+    function atLimit(module) {
+      const prefix = module + '\n// 边界🌊';
+      return prefix + 'x'.repeat(limit - Buffer.byteLength(prefix));
+    }
+    async function checkLimit(name, channel, candidate) {
+      assert.equal(Buffer.byteLength(candidate), limit);
+      assert.ok(candidate.length < limit);
+      const accepted = await publishModule(name, candidate, channel);
+      assert.equal(accepted.error, undefined);
+      const route = `${url}/${channel}/${accepted.hash}.mjs`;
+      assert.equal(await (await fetch(route)).text(), candidate);
+      const rejected = await publishModule(name, candidate + 'x', channel, true);
+      assert.match(rejected.error, /1048577\s*\/\s*1048576/);
+      assert.match(rejected.error, new RegExp(name.replaceAll('.', '\\.')));
+      assert.equal((await fetch(`${url}/${channel}/${sourceHash(candidate + 'x')}.mjs`)).status, 404);
+      assert.equal((await fetch(`${url}/${channel}/${rejected.hash}.mjs`)).status, 404);
+      assert.equal(await (await fetch(route)).text(), candidate);
+      return accepted;
+    }
+    await checkLimit('input.mjs', 'input', atLimit(fixture['input.mjs']));
+    const longSource = atLimit(source.replace('gain = 3', 'gain = 5'));
+    const updated = await checkLimit('render-scene.mjs', 'render', longSource);
     assert.deepEqual(updated.parts, analyze(longSource));
-    await assert.rejects(readSource(file('render-scene.mjs'), true), /64 KiB/);
-    const invalid = await publish('let mutation = 1;\n' + longSource);
+    assert.deepEqual((await get('/scene')).render, updated);
+    const invalid = await publish('let mutation = 1;\n' + source);
     assert.match(invalid.error, /renderParts/);
     assert.equal((await fetch(`${url}/render/${invalid.hash}.mjs`)).status, 404);
     assert.deepEqual((await get('/scene')).render, updated);

@@ -126,7 +126,9 @@ static bool safe_module_envelope(BC *old, BC *next) {
     return true;
 }
 int studio_module(const char *filename, const char *source, int game, int points) {
-    if (!cx || tx || build_count >= BUILDS || strlen(source) > 65536 || strlen(filename) > 128 ||
+    size_t source_bytes = strlen(source);
+    if (!source_fits(source_bytes)) return -1;
+    if (!cx || tx || build_count >= BUILDS || strlen(filename) > 128 ||
         (current != -1 && game != 2))
         return reject("catalog limit, busy or unreviewed dependency");
     JSAtom file = JS_NewAtom(cx, filename);
@@ -135,7 +137,7 @@ int studio_module(const char *filename, const char *source, int game, int points
     if (duplicate)
         return reject("duplicate module identity");
     JSValue mod =
-        JS_Eval(cx, source, strlen(source), filename, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        JS_Eval(cx, source, source_bytes, filename, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     if (JS_IsException(mod)) {
         capture_error();
         return -1;

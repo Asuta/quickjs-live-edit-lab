@@ -2,7 +2,7 @@ import http from 'node:http';
 import {open,readFile,stat} from 'node:fs/promises';
 import {constants,watch,watchFile,unwatchFile} from 'node:fs';
 import {fileURLToPath} from 'node:url';
-import {readPublication,readSource,sourceHash as digest,sceneBundleHash} from './publication.mjs';
+import {readPublication,readSource,LISTENER_BYTES,sourceHash as digest,sceneBundleHash} from './publication.mjs';
 import {renderPartFingerprints} from './render-fingerprints.mjs';
 import {openFaultHistory,validSession} from './fault-history.mjs';
 import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note.mjs';
@@ -42,7 +42,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   const [takeSceneNote,takeInputNote]=await Promise.all(channels.map(channel=>createNoteConsumer(here,channel)));
   const optional=new Set(notes),filesToScan=[...sources,...notes];
   const readForPublication=file=>optional.has(file)?readReleaseNote(file):readSource(file,file===inputFile||file===migrationFile||file===renderFile,
-    file===renderFile?1024*1024:undefined);
+    file===keys?LISTENER_BYTES:undefined);
   let inputOffer,renderOffer,writeGeneration=0;
   function valueOf(result){if(result.status==='rejected')throw result.reason;return result.value;}
   // Called only after the entire batch is stable. Validation/installation has no await gap.
@@ -141,18 +141,21 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   }
   function selectBoot(){boot=renderFile?{...latest,render:renderOffer}:latest;}
   function refreshScene(batch,sceneNote){
-    let source='',paintSource='',listenerText='',migrationText='',error,stage='publish.read';
+    let source,paintSource='',listenerText='',migrationText='',error,stage='publish.read';
     try{
-      [source,paintSource,listenerText]=batch.slice(1,4).map(valueOf);
+      source=valueOf(batch[1]);
+      paintSource=valueOf(batch[2]);
+      listenerText=valueOf(batch[3]);
       if(migration){stage='publish.migration';migrationText=valueOf(batch[4]);}
     }catch(e){error=e.message;}
-    const hash=digest(source),paintHash=digest(paintSource),listenerHash=digest(listenerText);
+    const hash=digest(source??''),paintHash=digest(paintSource),listenerHash=digest(listenerText);
     const migrationHash=migration?digest(migrationText):undefined;
     const parts=[hash,paintHash,listenerHash];if(migration)parts.push(migrationHash);if(error)parts.push(stage,error);
     const bundle=sceneBundleHash(parts);
     const summary=takeSceneNote(sceneNote,error?undefined:bundle);
     if(latest?.bundle===bundle)return;
-    const header={protocol,seq:++seq,hash,paintHash,listenerHash,bundle,...(summary?{summary}:{}),...(migration?{migrationProtocol:1,migrationHash}:{})};
+    const sourceBytes=source===undefined?undefined:Buffer.byteLength(source);
+    const header={protocol,seq:++seq,hash,paintHash,listenerHash,bundle,sourceBytes,...(summary?{summary}:{}),...(migration?{migrationProtocol:1,migrationHash}:{})};
     try{
       if(error)throw Error(error);
       stage='publish.game';const shape=shapeOf(source);

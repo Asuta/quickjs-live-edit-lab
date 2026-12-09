@@ -4,7 +4,7 @@ import {open,realpath,rename,unlink} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {readSource,sourceHash,sceneBundleHash} from './publication.mjs';
+import {readSource,sourceHash,sceneBundleHash,LISTENER_BYTES} from './publication.mjs';
 
 export function releaseNoteFile(directory,channel){
   if(channel!=='scene'&&channel!=='input')throw Error('通道必须为 scene 或 input');
@@ -66,7 +66,7 @@ export async function writeReleaseNote(directory,channel,summary,{migration=true
   const target=releaseNoteFile(directory,channel),text=normalizedSummary(summary);
   if(!text)throw Error('更新说明须为 1–160 个字符的单行文字，不可含控制字符');
   const files=channel==='input'?['input.mjs']:['game.mjs','renderer.mjs','listeners.json',...(migration?['migration.mjs']:[])];
-  const hashes=await Promise.all(files.map(async name=>sourceHash(await readSource(new URL(name,directory),name==='input.mjs'||name==='migration.mjs'))));
+  const hashes=await Promise.all(files.map(async name=>sourceHash(await readSource(new URL(name,directory),name==='input.mjs'||name==='migration.mjs',name==='listeners.json'?LISTENER_BYTES:undefined))));
   const hash=channel==='input'?hashes[0]:sceneBundleHash(hashes),note={id:randomUUID(),channel,hash,summary:text};
   // A reader sees either the old note or the complete new one. Writers on different channels
   // never share a destination; same-channel races replace a whole note (last rename wins).

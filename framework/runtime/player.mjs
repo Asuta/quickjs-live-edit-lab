@@ -238,11 +238,13 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     });
   onClose(()=>inputHost.close());
   const snapshot=f=>f&&({phase:f.phase,round:f.round,steps:f.steps,score:f.score,dataVersion:f.dataVersion??1});
-  let receiptSequence=0;
-  function receipt(offer,{kind,stage,detail,before,after,listenerDelta,migration,channel,renderHash,activeRenderHash,styleHash,activeStyleHash},previous){
+  let receiptSequence=0, presentedProjectionPeak=0;
+  function receipt(offer,{kind,stage,detail,before,after,listenerDelta,migration,captureBytes,channel,renderHash,activeRenderHash,styleHash,activeStyleHash},previous){
     const applied=previous&&active===offer&&previous.bundle!==offer.bundle&&stage==='applied'&&['direct','paint','migrated'].includes(kind);
     const summary=applied?releaseSummary(offer.summary):undefined;
+    const framePeakBytes=Math.max(vm.framePeakBytes?.(lane)??0,presentedProjectionPeak)||undefined;
     const r={session,receiptSequence:++receiptSequence,surface:display.surface,kind,stage,bundle:offer.bundle,appliedBundle:active.bundle,edition,revision:vm.revision(),mounts:vm.starts(),
+      usage:{sourceBytes:offer.sourceBytes,captureBytes,framePeakBytes},
       sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),before:snapshot(before),after:snapshot(after),listenerDelta,migration,detail,...(summary?{summary}:{}),
       ...(browserRender?{activeRenderHash:activeRenderHash??display.inspect().hash}:{}),...(channel?{channel}:{}),
       ...(channel==='render'?{renderHash}:{}),...(channel==='style'?{styleHash,activeStyleHash}:{})};
@@ -277,9 +279,10 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
           if(current())hold();
         }:undefined,
         stageFrame:browserRender?(p,target,f,final)=>{checkFrame(target,f);return graphics.validate(f,final);}:stage,
-        present(f){
+        present(f,projectedBytes){
           try{if(graphics)graphics.commit();else display.present();}
           catch(e){throw new DrawError(e,f);}
+          if(projectedBytes!==undefined)presentedProjectionPeak=Math.max(presentedProjectionPeak,projectedBytes);
           syncFrame(f);
         },freeze,
         install(next,trial,decl){

@@ -10,6 +10,7 @@ import {readPublication,sourceHash} from '../framework/runtime/publication.mjs';
 import {chromium,expect} from 'playwright/test';
 import {verifyFaultHistory,verifyFaultReporting,verifyOfflineBootReport} from './verify-fault-reporting.mjs';
 import {verifyInputFaults} from './verify-input-faults.mjs';
+import {verifySizeUpgrade} from './verify-size-upgrade.mjs';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
 import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
 import {verifyStyleUpgrade} from './verify-style-upgrade.mjs';
@@ -83,6 +84,9 @@ try{
   const inputPage=await open(url,true);
   try{await verifyInputFaults({page:inputPage,url,inputSource:await read('input.mjs'),gameSource:await read('game.mjs'),publish,change,inspect});}
   finally{await inputPage.close();}
+  const sizePage=await open(url,true);
+  try{await verifySizeUpgrade({page:sizePage,url,source:await read('game.mjs'),inspect,change});}
+  finally{await sizePage.close();}
   await verifyFramePacing(browser,{dir:project,url},'2d');
   const p=await open(url,true);assert.equal((await fetch(url+'edit/sessions')).status,404); // opt-in tools are off
   const feed=p.locator('#release-feed'), entries=feed.locator('.release-note');

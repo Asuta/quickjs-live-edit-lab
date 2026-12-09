@@ -1,8 +1,13 @@
 // Ordinary data only; lexical edges and callback identities are validated, not serialized.
-// Protocol 1: a manifest of lexical edges + one reference-preserving vector of data
-// cells. Never serialize function objects, bytecode or environments. The importer
-// independently walks its own candidate closures and keeps its own helper handles.
+// The migration ABI stays at 1. New capture packets prefix the QuickJS data
+// with a format marker and SHA-256 of the exact factory source. Legacy packets
+// begin with QuickJS's BC_VERSION and include the full factory text in the layout.
+#include "capture-sha256.inc"
+static const uint8_t capture_magic[] = {'Q','V','C',2};
+enum { CAPTURE_HEADER = sizeof capture_magic + 32, LEGACY_CAPTURE_BYTES = 65536 };
+_Static_assert(sizeof capture_blob == GAME_CAPTURE_BYTES, "capture buffer capacity");
 int arcade_migration_protocol(void) { return 1; }
+int arcade_capture_capacity(void) { return sizeof capture_blob; }
 uint8_t *arcade_copy_buffer(void) { return capture_blob; }
 typedef struct { JSObject *o; BC *b; JSVarRef **refs; } ViewNode;
 typedef struct {
@@ -51,12 +56,10 @@ static int view_node(ViewGraph *g, int lane, JSValue fn, BC *parent, Ownership *
     if (!direct_child(parent,b) || !plain_callable(o,b)) return -1;
     g->nodes[g->nf]=(ViewNode){o,b,refs}; return g->nf++;
 }
-static int view_graph(ViewGraph *g, int lane, BC *parent, Ownership *shadow) {
+static int view_graph(ViewGraph *g, int lane, BC *parent, Ownership *shadow, bool legacy) {
     g->layout=JS_NewArray(cx);
-    // Exact candidate factory text is a bounded discriminator, not executable
-    // payload. Equal names/capture layouts alone cannot prove equal code.
     if (JS_IsException(g->layout) || !parent->source || parent->source_len<=0 ||
-        part(g,JS_NewStringLen(cx,parent->source,parent->source_len))<0 ||
+        (legacy && part(g,JS_NewStringLen(cx,parent->source,parent->source_len))<0) ||
         view_node(g,lane,held_view[lane],parent,shadow)<0) return -1;
     for (int i=0;i<g->nf;i++) {
         ViewNode *node=&g->nodes[i]; BC *b=node->b;
@@ -97,11 +100,24 @@ static bool prove_view_graph(ViewGraph *g,JSValue *items) {
     }
     return true;
 }
-static int transfer(JSValue packet) {
-    size_t n; uint8_t *data=JS_WriteObject(cx,&n,packet,JS_WRITE_OBJ_REFERENCE);
+static int capture_limit(size_t bytes, size_t limit) {
+    snprintf(output,sizeof output,"view capture %zu bytes exceeds limit %zu bytes",bytes,limit);
+    return -1;
+}
+static int transfer(JSValue packet, BC *candidate) {
+    size_t n;
+    uint8_t *data=JS_WriteObject(cx,&n,packet,JS_WRITE_OBJ_REFERENCE);
     if (!data) return paint_exception(cx,"view capture copy");
-    int ok=n>0 && n<=sizeof capture_blob; if (ok) memcpy(capture_blob,data,n);
-    js_free(cx,data); return ok?(int)n:reject("view capture limit");
+    size_t bytes = CAPTURE_HEADER + n;
+    if (bytes > sizeof capture_blob) {
+        js_free(cx,data);
+        return capture_limit(bytes,sizeof capture_blob);
+    }
+    memcpy(capture_blob,capture_magic,sizeof capture_magic);
+    capture_sha256((const uint8_t *)candidate->source,candidate->source_len,capture_blob+sizeof capture_magic);
+    memcpy(capture_blob+CAPTURE_HEADER,data,n);
+    js_free(cx,data);
+    return (int)bytes;
 }
 int arcade_export_view(int id) {
     if (!tx || id<0 || id>=count) return reject("no prepared view");
@@ -111,7 +127,8 @@ int arcade_export_view(int id) {
         return reject("cannot preview shared, special or changed lane graph");
     ViewGraph g={0}; DataGraph data={0}; int rc=-1;
     JSValue vals=JS_UNDEFINED, envelope=JS_UNDEFINED, detached=JS_UNDEFINED, result=JS_UNDEFINED;
-    if (view_graph(&g,id,parent_to(),NULL)<0) {reject("unproven view/helper bytecode dependencies or lexical graph"); goto out;}
+    BC *candidate=parent_to();
+    if (view_graph(&g,id,candidate,NULL,false)<0) {reject("unproven view/helper bytecode dependencies or lexical graph"); goto out;}
     for (int i=0;i<g.nc;i++) if (!data_edge(&data,*g.cells[i]->pvalue,0,NULL,id)) {
         reject("view capture is not a lossless ordinary data graph"); goto out;
     }
@@ -124,8 +141,20 @@ int arcade_export_view(int id) {
         // same copied state. Apply the overlay ONLY to that detached copy.
         JSValue pair[]={JS_DupValue(cx,vals),JS_DupValue(cx,l->state_root)};
         envelope=JS_NewArrayFrom(cx,2,pair); if (JS_IsException(envelope)) goto alloc_error;
-        int bytes=transfer(envelope); if (bytes<0) goto out;
-        detached=JS_ReadObject(cx,capture_blob,bytes,JS_READ_OBJ_REFERENCE);
+        size_t bytes;
+        uint8_t *copy=JS_WriteObject(cx,&bytes,envelope,JS_WRITE_OBJ_REFERENCE);
+        if (!copy) goto alloc_error;
+        // A patch can shorten up to 16 strings (1024 UTF-8 bytes each).
+        // Allow their serialized UTF-16 forms and the extra envelope reference
+        // while bounding the temporary decode. The final packet has its own check.
+        size_t clone_limit=sizeof capture_blob + 16 * (2 * 1024 + 8) + 32;
+        if (bytes>clone_limit) {
+            js_free(cx,copy);
+            snprintf(output,sizeof output,"view capture staging %zu bytes exceeds limit %zu bytes",bytes,clone_limit);
+            goto out;
+        }
+        detached=JS_ReadObject(cx,copy,bytes,JS_READ_OBJ_REFERENCE);
+        js_free(cx,copy);
         JSValue *clones; uint32_t n;
         if (JS_IsException(detached) || !js_get_fast_array(cx,detached,&clones,&n) || n!=2 ||
             copy_props(clones[1],JS_VALUE_GET_OBJ(l->patch))<0) goto alloc_error;
@@ -137,7 +166,7 @@ int arcade_export_view(int id) {
     }
     JSValue packet[]={JS_DupValue(cx,g.layout),JS_DupValue(cx,vals)};
     result=JS_NewArrayFrom(cx,2,packet); if (JS_IsException(result)) goto alloc_error;
-    rc=transfer(result); goto out;
+    rc=transfer(result,candidate); goto out;
 alloc_error: rc=paint_exception(cx,"capture allocation");
 out: JS_FreeValue(cx,g.layout); JS_FreeValue(cx,vals); JS_FreeValue(cx,envelope);
     JS_FreeValue(cx,detached); JS_FreeValue(cx,result); return rc;
@@ -149,13 +178,29 @@ static bool same_layout(JSValue a, JSValue b) {
     return true;
 }
 int arcade_import_shadow_view(int id, int len) {
-    if (tx || id<0 || id>=count || len<=0 || len>COPY_BYTES) return reject("invalid shadow frame");
+    if (tx || id<0 || id>=count || len<=0) return reject("invalid shadow frame");
+    if ((size_t)len>sizeof capture_blob) return capture_limit(len,sizeof capture_blob);
     Ownership owners={0}; ViewGraph g={0}; BC *p=bytecode(builds[current].make);
+    const uint8_t *payload=capture_blob;
+    bool legacy=payload[0]==BC_VERSION;
+    if (legacy) {
+        if (len>LEGACY_CAPTURE_BYTES) return capture_limit(len,LEGACY_CAPTURE_BYTES);
+    } else {
+        if (len<=CAPTURE_HEADER || memcmp(payload,capture_magic,sizeof capture_magic))
+            return reject("unsupported view capture format");
+        uint8_t digest[32];
+        if (!p->source || p->source_len<=0) return reject("missing candidate factory source");
+        capture_sha256((const uint8_t *)p->source,p->source_len,digest);
+        if (memcmp(payload+sizeof capture_magic,digest,sizeof digest))
+            return reject("candidate shadow factory source mismatch");
+        payload+=CAPTURE_HEADER;
+        len-=CAPTURE_HEADER;
+    }
     if (!ownership(&owners,p)) return reject("unproven shadow helper ownership");
-    JSValue packet=JS_ReadObject(cx,capture_blob,len,JS_READ_OBJ_REFERENCE);
+    JSValue packet=JS_ReadObject(cx,payload,len,JS_READ_OBJ_REFERENCE);
     if (JS_IsException(packet)) return paint_exception(cx,"capture import");
     JSValue *parts,*items; uint32_t n,m; int rc=-1;
-    if (view_graph(&g,id,p,&owners)<0 || !js_get_fast_array(cx,packet,&parts,&m) || m!=2 ||
+    if (view_graph(&g,id,p,&owners,legacy)<0 || !js_get_fast_array(cx,packet,&parts,&m) || m!=2 ||
         !same_layout(g.layout,parts[0]) || !js_get_fast_array(cx,parts[1],&items,&n) || n!=(uint32_t)g.nc) {
         reject("candidate shadow lexical graph mismatch"); goto out;
     }

@@ -74,25 +74,34 @@ async function createEngine(wasm, modules, {shadow = false} = {}) {
   function painterHandle(result) {
     const id = check(result);
     let disposed = false;
+    function jsonArgument(value, call) {
+      const json = JSON.stringify(value);
+      return json === undefined ? call(0) : string(json, call);
+    }
     return {
       draw(frame, surface) {
         if (disposed) throw Error('renderer disposed');
-        return string(JSON.stringify({frame, surface}), p => {
-          const out = ex.arcade_paint_draw(id, p);
-          if (!out) throw Error(text(ex.binding_error()));
-          return JSON.parse(text(out));
-        });
+        const out = ex.arcade_paint_draw_parts
+          ? jsonArgument(frame, f => jsonArgument(surface, s => ex.arcade_paint_draw_parts(id, f, s)))
+          : string(JSON.stringify({frame, surface}), p => ex.arcade_paint_draw(id, p));
+        if (!out) throw Error(text(ex.binding_error()));
+        return JSON.parse(text(out));
       },
       close() {
         if (!disposed) { ex.arcade_paint_drop(id); disposed = true; }
       },
     };
   }
-  function snapshot(id) {
+  const legacyFramePeaks = ex.held_frame_peak_bytes ? null : [];
+  function snapshot(id, onEncoded) {
     const p=(ex.held_snapshot_checked ?? ex.held_snapshot)(id);
     if (!p) throw Error(text(ex.binding_error()));
-    const f=JSON.parse(text(p));
+    const memory = new Uint8Array(ex.memory.buffer);
+    const bytes = memory.subarray(p, memory.indexOf(0, p));
+    const f=JSON.parse(dec.decode(bytes));
     if (shadow && f===null) throw Error(text(ex.binding_error()) || 'shadow view returned null');
+    if (legacyFramePeaks) legacyFramePeaks[id] = Math.max(legacyFramePeaks[id] ?? 0, bytes.length);
+    onEncoded?.(bytes.byteLength);
     return f;
   }
   check(ex.studio_init());
@@ -105,6 +114,11 @@ async function createEngine(wasm, modules, {shadow = false} = {}) {
     }
     check(ex.studio_start(0));
   } catch (e) { ex.studio_close(); throw e; }
+  function checkCaptureSize(bytes) {
+    const capacity = ex.arcade_capture_capacity?.() ?? 65536;
+    if (!Number.isSafeInteger(capacity) || capacity <= 0) throw Error('invalid WASM capture capacity');
+    if (bytes > capacity) throw Error(`view capture ${bytes} bytes exceeds limit ${capacity} bytes`);
+  }
   let serial = 0;
   return {
     shadowBudgeted: !!shadow,
@@ -120,17 +134,25 @@ async function createEngine(wasm, modules, {shadow = false} = {}) {
     newPainter(source) { return painterHandle(string(source, ex.arcade_paint_open)); },
     newMigrationPlanner: ex.arcade_migration_open && ((policy, file, adapter) => painterHandle(
       string(policy, p => string(file, f => string(adapter, a => ex.arcade_migration_open(p, f, a)))))),
-    preparedViewData(id){const n=check(ex.arcade_export_view(id));return new Uint8Array(ex.memory.buffer,ex.arcade_copy_buffer(),n).slice()},
-    projectView(id,bytes){
+    preparedViewData(id) {
+      const size = check(ex.arcade_export_view(id));
+      checkCaptureSize(size);
+      return new Uint8Array(ex.memory.buffer, ex.arcade_copy_buffer(), size).slice();
+    },
+    projectView(id, bytes, onEncoded) {
       if (!shadow) throw Error('projection requires a disposable bounded shadow');
-      if (bytes.length>65536) throw Error('capture limit');
-      return run('projected view',()=>{
-        new Uint8Array(ex.memory.buffer,ex.arcade_copy_buffer(),bytes.length).set(bytes);
-        check(ex.arcade_import_shadow_view(id,bytes.length));return snapshot(id);
+      if (!ArrayBuffer.isView(bytes) || bytes.BYTES_PER_ELEMENT !== 1) throw Error('expected view capture bytes');
+      const size = bytes.byteLength;
+      checkCaptureSize(size);
+      return run('projected view', () => {
+        new Uint8Array(ex.memory.buffer, ex.arcade_copy_buffer(), size).set(bytes);
+        check(ex.arcade_import_shadow_view(id, size));
+        return snapshot(id, onEncoded);
       });
     },
     open: (label) => run('open',()=>check(string(label, ex.studio_open))),
     frame: (id) => run('view',()=>snapshot(id)),
+    framePeakBytes: ex.held_frame_peak_bytes ?? (id => legacyFramePeaks[id] ?? 0),
     same: (id) => !!ex.identities(id),
     rootIdentity: (id) => !!ex.studio_root_identity(id),
     compatible: (target) => !!ex.studio_direct_compatible(target),

@@ -83,7 +83,7 @@ export function planMigration(shadow,offer,active,before,targetFrame){
 export async function applyRelease({offer,active,vm,lane,engine,owned,painter,catalog,isCurrent,
   activeDeclaration,prepareDisplay,stageFrame,install,present,report,freeze}){
   if(!isCurrent()||offer.bundle===active.bundle)return;
-  let stage='offer',shadow,trial,tx,prepared=false,installed=false,before,next,migration,kind='direct';
+  let stage='offer',shadow,trial,tx,prepared=false,installed=false,before,next,migration,captureBytes,projectedBytes,kind='direct';
   try{
     stage=offer.stage??'offer';requireOffer(offer);
     stage='compatibility';if(offer.shape!==active.shape)throw Error('开局初始化结构不兼容；scalar 迁移不支持替换 startGame 初始化图');
@@ -116,21 +116,25 @@ export async function applyRelease({offer,active,vm,lane,engine,owned,painter,ca
       shadow.key(probe,'toggle');shadow.tick(probe);const sample=shadow.frame(probe);
       sameDeclaration(sample,targetDecl);const sampleDraw=stageFrame(trial,offer,sample,false);
       if(sampleDraw){await sampleDraw;if(!isCurrent())return;}
-      stage='preflight.project';next=shadow.projectView(probe,vm.preparedViewData(lane));sameDeclaration(next,targetDecl);
+      stage='preflight.project';
+      const captured=vm.preparedViewData(lane);
+      captureBytes=captured.byteLength;
+      next=shadow.projectView(probe,captured,size=>{projectedBytes=size;});
+      sameDeclaration(next,targetDecl);
     }
     stage='preflight.paint';const projectedDraw=stageFrame(trial??painter,offer,next,true);
     if(projectedDraw){await projectedDraw;if(!isCurrent())return;}
     stage='commit.native';if(prepared){vm.commit(rev);prepared=false;}
     // From this point on there is no rollback: even a listener/presentation failure must not say retained.
     installed=true;stage='commit.install';install(offer,trial,targetDecl??activeDeclaration);trial=null;
-    stage='commit.listeners';tx.commit();stage='present';present(next);
-    report({kind,stage:'applied',detail,before,after:next,listenerDelta:tx.delta,migration});
+    stage='commit.listeners';tx.commit();stage='present';present(next,projectedBytes);
+    report({kind,stage:'applied',detail,before,after:next,listenerDelta:tx.delta,migration,captureBytes});
   }catch(e){
     if(!isCurrent()&&!installed)return;
     if(prepared){vm.abort();prepared=false;}
     if(installed)freeze(e,`publish.${stage}`);
     report({kind:installed?'installed-error':'retained',stage,detail:String(e?.message??e),before,
-      after:installed?next:before,listenerDelta:installed?tx?.delta:null,migration});
+      after:installed?next:before,listenerDelta:installed?tx?.delta:null,migration,captureBytes});
   }finally{
     if(prepared)vm.abort();
     if(!installed)tx?.abort();

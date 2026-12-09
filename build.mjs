@@ -26,7 +26,7 @@ if (!liveEdit.includes('static int lab_live_edit(') || liveEdit.includes('if (!c
 const common = 'malloc free advance held_key held_snapshot held_snapshot_checked identities mount_count binding_revision binding_gc binding_open binding_error';
 const targets = [
   {file: 'engine.wasm', src: 'framework/engine/engine.c', flags: ['-DSTUDIO_BUILD_LIMIT=64'],
-    exports: common+' studio_init studio_module studio_start studio_open studio_root_identity studio_spawns studio_functions studio_direct_compatible studio_prepare studio_commit studio_abort studio_close studio_pin_helper arcade_migration_protocol arcade_migration_open arcade_paint_open arcade_paint_drop arcade_paint_draw arcade_shadow_begin arcade_shadow_exhausted arcade_export_view arcade_import_shadow_view arcade_copy_buffer'},
+    exports: common+' studio_init studio_module studio_start studio_open studio_root_identity studio_spawns studio_functions studio_direct_compatible studio_prepare studio_commit studio_abort studio_close studio_pin_helper arcade_migration_protocol arcade_migration_open arcade_paint_open arcade_paint_drop arcade_paint_draw arcade_shadow_begin arcade_shadow_exhausted held_frame_peak_bytes arcade_paint_draw_parts arcade_capture_capacity arcade_export_view arcade_import_shadow_view arcade_copy_buffer'},
   {file: 'private-binding.wasm', src: 'framework/engine/adapters/private-binding.c', flags: [],
     exports: common+' binding_boot binding_close binding_patch migrate_binding migrate_array_binding grant'},
 ];
@@ -58,7 +58,7 @@ try {
   fs.mkdirSync(dist,{recursive:true});
   for (const {file} of targets) fs.copyFileSync(path.join(stage,file),path.join(dist,file));
   fs.copyFileSync(path.join(root,'vendor/quickjs/LICENSE'),path.join(dist,'QuickJS-LICENSE'));
-  const manifest={abi:1,sha256:artifacts['engine.wasm'].sha256,version:'1.0.2', artifacts, toolchain:{zig:'0.13.0',target:'wasm32-wasi',mode:'reactor'},
+  const manifest={abi:1,sha256:artifacts['engine.wasm'].sha256,version:'1.1.0', artifacts, toolchain:{zig:'0.13.0',target:'wasm32-wasi',mode:'reactor'},
     provenance:{quickjs:{tag:'v0.15.1',source:'https://github.com/quickjs-ng/quickjs/tree/v0.15.1',license:'MIT',notice:'QuickJS-LICENSE'},
       liveEdit:{commit:'3a8c46267dc59aef3b5e6c0c9fb37a227b5c0270',patchSha256:patchSha,source:'https://github.com/denoland/v8x/blob/3a8c46267dc59aef3b5e6c0c9fb37a227b5c0270/patches/quickjs-85-module-live-edit.patch'},
       framework:'Locally extracted HotReload native host, held callbacks, module transactions, private-binding and renderer adapters.',notices:'THIRD-PARTY.md'}};
