@@ -25,7 +25,9 @@ function recordPart(name, group) {
 function createTrail({THREE, group, resources, state, surface}) {
   recordPart('trail', group);
   state.firstContext ??= surface.contextId;
+  group.userData.firstContext = state.firstContext;
   state.samples ??= [];
+  group.userData.samples = state.samples;
   group.userData.historyAtBuild = [...state.samples];
   const geometry = resources.own(new THREE.BoxGeometry(.12, .12, .12));
   geometry.addEventListener('dispose', () => { group.userData.frees = (group.userData.frees ?? 0) + 1; });
@@ -33,7 +35,6 @@ function createTrail({THREE, group, resources, state, surface}) {
   group.add(new THREE.Mesh(geometry, material));
   return {parent: 'actor', update(frame) {
     if (state.samples.at(-1) !== frame.steps) state.samples.push(frame.steps);
-    group.userData.samples = state.samples;
     group.position.y = .7;
   }};
 }
@@ -67,7 +68,7 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
   const states = () => Promise.all(pages.map(inspect));
   const trace = () => Promise.all(pages.map(snapshot));
   const pictures = () => Promise.all(pages.map(async p => (await pixels(p)).digest));
-  async function release(source, kind = 'paint', game) {
+  async function release(source, kind = 'paint', {game, newContext = false} = {}) {
     const before = await states();
     await publish(project, 'render-scene.mjs', source, game);
     await Promise.all(pages.map(async (page, i) => {
@@ -79,7 +80,9 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
       const now = await inspect(page), r = now.latestReports.render;
       assert.equal(r.kind, kind, JSON.stringify(r));
       assert.equal(r.session, old.latestReports.render.session);
-      assert.equal(now.render.contextId, old.render.contextId, 'persistent GPU context');
+      if (newContext) assert.notEqual(now.render.contextId, old.render.contextId, 'new root needs its own GPU context');
+      else assert.equal(now.render.contextId, old.render.contextId, 'persistent GPU context');
+      if (kind === 'retained') assert.deepEqual(now.render, old.render);
       assert.equal(r.activeRenderHash, kind === 'retained' ? old.render.hash : hash(source));
       assert.equal(now.render.hash, r.activeRenderHash);
       assert.equal(now.mounts, 1); assert.ok(now.sameBody && now.sameCallbacks);
@@ -221,9 +224,6 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
   for (const s of badReceipts) assert.match(s.latestReports.render.detail,/trail history rejected/);
   assert.deepEqual((await trace()).map(s => s.live),shared.map(s => s.live));
   assert.deepEqual(await pictures(),beforeFailure);
-  await release(replace(helper,'halfHeight = 3.6','halfHeight = 4'),'retained');
-  assert.deepEqual((await trace()).map(s => s.live),shared.map(s => s.live));
-  assert.deepEqual(await pictures(),beforeFailure);
 
   // Only the mounted mesh owns these hooks. A private shadow is free to draw its own objects.
   // Each hook records a non-rollbackable effect before throwing. Rejection alone is insufficient.
@@ -258,7 +258,7 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
     (group.userData.frames ??= []).push({phase:frame.phase, steps:frame.steps, context:surface.contextId});
     group.position.y = .95;`);
   const rejectedPair = replace(paired, 'group.position.y = .95;', "if (frame.phase === 'paused') { state.samples.push(-7); throw Error('paired trail rejected'); } group.position.y = .95;");
-  await release(rejectedPair,'retained',game);
+  await release(rejectedPair,'retained',{game});
   for (const s of await states()) assert.match(s.latestReports.game.detail,/paired trail rejected/);
   assert.deepEqual((await trace()).map(s => s.live),shared.map(s => s.live));
   assert.deepEqual(await pictures(), beforeFailure);
@@ -269,7 +269,7 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
       state.samples.push(-8); group.position.y = 9; throw Error('live context trail rejected');
     }
     group.position.y = .95;`);
-  await release(liveFailure,'retained',game);
+  await release(liveFailure,'retained',{game});
   for (const s of await states()) assert.match(s.latestReports.game.detail,/live context trail rejected/);
   assert.deepEqual((await trace()).map(s => s.live),shared.map(s => s.live));
   assert.deepEqual(await pictures(), beforeFailure);
@@ -277,7 +277,7 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
   const skipsFresh = replace(paired, 'group.position.y = .95;', `
     if (!group.userData.historyAtBuild.length) throw Error('fresh trail needs initialization');
     group.position.y = .95;`);
-  await release(skipsFresh,'retained',game);
+  await release(skipsFresh,'retained',{game});
   for (const s of await states()) {
     assert.equal(s.latestReports.game.stage,'preflight.sample');
     assert.match(s.latestReports.game.detail,/fresh trail needs initialization/);
@@ -299,7 +299,7 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
     }
     group.position.y = .95;`);
   await Promise.all(pages.map(page => page.evaluate(() => { window.partGatePairStart = window.partGate.length; })));
-  await release(finalPaint,'paint',game);
+  await release(finalPaint,'paint',{game});
   const applied = await states();
   for (const [i,page] of pages.entries()) {
     const {frame,render} = applied[i];
@@ -336,5 +336,70 @@ export async function verifyRenderParts({project, pages, dimension, starter, ins
     assert.deepEqual(live.trail.historyAtBuild,shared[i].live.trail.samples);
     assert.deepEqual(live.trail.samples,shared[i].live.trail.samples,'fresh steps must not enter installed history');
     console.log(`PASS parts ${dimension}/${render.backend}: context=${render.contextId}, steps=${frame.steps}, history=${live.trail.samples.length}, final draws=1, magenta pixels=${result.magenta}, retained callbacks=0`);
+  }
+
+  const beforeRoot = await trace();
+  // Move trail to the first slot so positional state handoff cannot pass as a match by ID.
+  const rootPaint = replace(replace(finalPaint, '0x102539', '0xff0000'),
+    'track: createTrack, player: createPlayer, lamp: createLamp, trail: createTrail',
+    'trail: createTrail, track: createTrack, player: createPlayer, lamp: createLamp');
+  await release(rootPaint, 'paint', {newContext:true});
+  const rootStates = await states();
+  for (const [i, page] of pages.entries()) {
+    await page.evaluate(contextId => {
+      const trail = window.partGate.find(({name, group}) => name === 'trail' &&
+        group.userData.frames?.some(frame => frame.context === contextId));
+      const root = trail?.group.parent?.parent;
+      if (!root?.isScene) throw Error('missing rebuilt trail on the active GPU context');
+      window.partGateRoot = root;
+    }, rootStates[i].render.contextId);
+  }
+  const rebuilt = await trace(), rootPixels = await Promise.all(pages.map(pixels));
+  for (const [i, value] of rebuilt.entries()) {
+    const old = beforeRoot[i], {frame} = rootStates[i];
+    assert.equal(frame.phase, 'paused'); assert.ok(frame.steps > 0 && old.live.trail.samples.length >= 2);
+    assert.ok(value.contexts > old.contexts, 'the browser must acquire a new GPU context');
+    assert.notEqual(value.root, old.root);
+    assert.deepEqual(Object.keys(value.live).sort(), Object.keys(old.live).sort());
+    for (const name of Object.keys(old.live)) assert.notEqual(value.live[name].group, old.live[name].group, name);
+    assert.equal(value.live.trail.parent, value.live.player.parent);
+    assert.deepEqual(value.live.trail.historyAtBuild, old.live.trail.samples);
+    assert.deepEqual(value.live.trail.samples, old.live.trail.samples);
+    assert.equal(value.live.trail.firstContext, applied[i].render.contextId);
+    assert.equal(value.disposed[old.live.trail.group], 1);
+    const [r, g, b] = rootPixels[i].background;
+    assert.ok(r > 140 && r > 2*g && r > 2*b, `new root background missing from board: ${rootPixels[i].background}`);
+  }
+
+  const brokenRoot = replace(rootPaint, 'actor.position.set(', `
+    if (frame.phase === 'paused') {
+      scene.getObjectByName('gate-trail').userData.samples.push(-11);
+      throw Error('rebuilt root rejected');
+    }
+    actor.position.set(`);
+  await release(brokenRoot, 'retained');
+  const rejected = await states(), kept = await trace();
+  assert.deepEqual(await pictures(), rootPixels.map(p => p.digest), 'every paused board pixel survives a failed root');
+  for (const [i, value] of kept.entries()) {
+    assert.match(rejected[i].latestReports.render.detail, /rebuilt root rejected/);
+    assert.equal(rejected[i].latestReports.render.stage, 'render.preflight');
+    assert.ok(value.contexts > rebuilt[i].contexts, 'the failed root must run on a private GPU');
+    assert.equal(value.root, rebuilt[i].root);
+    assert.deepEqual(value.live, rebuilt[i].live, 'candidate writes must not enter the mounted history');
+    assert.equal(value.disposed[value.live.trail.group], undefined);
+  }
+
+  const localPaint = replace(rootPaint, 'mesh.material.color.setHex(0xff00ff)', 'mesh.material.color.setHex(0x00ff00)');
+  await release(localPaint);
+  const local = await trace(), localPixels = await pictures();
+  for (const [i, value] of local.entries()) {
+    const old = kept[i];
+    assert.equal(value.root, old.root); assert.equal(value.contexts, old.contexts);
+    assert.deepEqual(value.calls, {...old.calls, trail:old.calls.trail+1});
+    for (const name of ['track','player','lamp']) assert.deepEqual(value.live[name], old.live[name], name);
+    assert.notEqual(value.live.trail.group, old.live.trail.group);
+    assert.deepEqual(value.live.trail.historyAtBuild, old.live.trail.samples);
+    assert.deepEqual(value.live.trail.samples, old.live.trail.samples);
+    assert.notEqual(localPixels[i], rootPixels[i].digest, 'local trail edit must reach the board after rejection');
   }
 }

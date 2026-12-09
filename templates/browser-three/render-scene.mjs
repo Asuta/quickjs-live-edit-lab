@@ -1,4 +1,4 @@
-// 浏览器宿主保留此场景、相机和锚点。常改的画面对象放在下方独立部件中。
+// 单独更新部件时沿用此场景和相机。编辑这里即可在当前局替换根场景。
 export function createScene({THREE, surface}) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x102539);

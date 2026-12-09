@@ -246,11 +246,12 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
       const nextOffer = {...offer, parts:manifest};
       const history = live.parts?.history();
       const replaceLostDevice = live.isDeviceLost();
-      if (live.parts && !requiredBackend && (!manifest || manifest.root !== live.parts.manifest.root))
-        throw Error('持久场景骨架或部件协议已改变；本局保留原画面。可独立更新的对象请放入 renderParts');
+      // Editor previews stay independent. For a live parts scene, decide whether the
+      // new code can edit the mounted root or needs an isolated replacement scene.
+      const partsRelease = !requiredBackend && !!(live.parts || manifest);
+      const sameRoot = partsRelease && !!live.parts && manifest?.root === live.parts.manifest.root;
       let trial, samples, sampleScope;
-      const fullProjection = live.parts && !requiredBackend && (mode !== 'render' || replaceLostDevice);
-      if (live.parts && !requiredBackend && !fullProjection) {
+      if (sameRoot && mode === 'render' && !replaceLostDevice) {
         const module = await cancellable(import(`/render/${hash}.mjs`), scope.signal);
         const {partTrial} = await cancellable(import('/render-parts.mjs'), scope.signal);
         trial = partTrial(live,hash,manifest,module.renderParts,scope.signal);
@@ -258,22 +259,23 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
       } else {
         // An updated gameplay projection can change every object's output. Stage an isolated
         // graph, then install that same graph and its validated pixels, with no second update.
-        if (mode === 'paired' && manifest) {
+        if (mode === 'paired' && partsRelease) {
           const fresh = owner();
           sampleScope = fresh;
           scope.resources.defer(() => fresh.controller.abort());
           samples = await cancellable(prepare(board,dimension,nextOffer,sampleScope,allocate,live.surface.backend),scope.signal);
         }
-        const historyAtCapture = fullProjection ? () => live.parts.history() : history;
+        // An edited root can change renderer settings, so give it a private GPU.
+        const historyAtCapture = partsRelease && live.parts && manifest ? () => live.parts.history() : history;
         trial = await cancellable(prepare(board,dimension,nextOffer,scope,allocate,requiredBackend,historyAtCapture,
-          fullProjection && !replaceLostDevice ? live.gpu : undefined),scope.signal);
+          sameRoot && !replaceLostDevice ? live.gpu : undefined),scope.signal);
       }
       scope.signal.throwIfAborted();
       let committed = false, validating = false, validated = false;
       function checkPending() {
         scope.signal.throwIfAborted(); if (committed) throw Error('浏览器画法候选已提交');
       }
-      return Object.freeze({hash, surface:trial.surface, local:!!trial.local, finalOnly:!!trial.local || !!fullProjection, get installed() { return committed || !!trial.installed; },
+      return Object.freeze({hash, surface:trial.surface, local:!!trial.local, finalOnly:partsRelease, get installed() { return committed || !!trial.installed; },
         async validate(frame, final = true) {
           checkPending(); if (validating) throw Error('浏览器画法候选正在预检');
           validated = false; validating = true;

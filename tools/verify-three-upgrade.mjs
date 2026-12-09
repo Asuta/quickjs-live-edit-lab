@@ -105,8 +105,7 @@ async function moveAndPause(p,targetX){
   const paused=await inspect(p);assert.equal(paused.frame.phase,'paused');assert.ok(paused.frame.steps>start.frame.steps);
   assert.equal(paused.frame.round,start.frame.round);return paused;
 }
-// Delegate to the exact module the player booted. Test its returned camera, not a
-// replacement fixture camera or what surface.dimension says the camera should be.
+// Check the generated camera through the same legacy module used for the visual baseline.
 function variant(starter,cameraType,reject=false){
   return `export async function createScene(ctx){
     const {createScene}=await import('/render/${starter}.mjs');
@@ -126,8 +125,7 @@ async function publish(project,name,source,game){
     await writeFile(path.join(project.dir,name),source);
   }finally{assert.equal(await realpath(hold),hold);await rm(hold);}
 }
-// A fresh page boots this legacy whole-scene wrapper for the existing replacement tests.
-// Use the same generated geometry, camera and materials on both sides of the visual comparison.
+// Use the generated geometry, camera and materials in the legacy whole-scene fixture.
 function legacyStarter(source){
   return source.replace('export function createScene(', 'function createRoot(')
     .replace('export const renderParts =', 'const parts =') + `
@@ -142,23 +140,38 @@ export function createScene(ctx) {
   return {...root, update(frame) { root.update(frame); for(const part of partsToUpdate)part.update(frame); }};
 }`;
 }
-async function swap(project,pages,source,kind,stage){
+async function swap(project,pages,source,kind,stage,game){
   const before=await Promise.all(pages.map(inspect)),offered=hash(source);
-  await publish(project,'render-scene.mjs',source);
-  await Promise.all(pages.map(async(p,i)=>{
-    const old=before[i];await p.waitForFunction(expected=>window.gameLab.inspect().latestReports.render?.renderHash===expected,offered);
+  await publish(project,'render-scene.mjs',source,game);
+  return Promise.all(pages.map(async(p,i)=>{
+    const old=before[i],seq=old.reports.at(-1).receiptSequence;
+    await p.waitForFunction(({offered,seq,paired})=>{
+      const {render,game}=window.gameLab.inspect().latestReports;
+      return render?.renderHash===offered&&render.receiptSequence>seq&&(!paired||game.receiptSequence>seq);
+    },{offered,seq,paired:game!==undefined});
     const now=await inspect(p),r=now.latestReports.render;
-    assert.equal(r.channel,'render');assert.ok(r.receiptSequence>old.reports.at(-1).receiptSequence);
-    assert.equal(r.kind,kind,JSON.stringify(r));assert.equal(r.stage,stage,JSON.stringify(r));
+    assert.equal(r.channel,'render');assert.equal(r.kind,kind,JSON.stringify(r));assert.equal(r.stage,stage,JSON.stringify(r));
     assert.deepEqual(r.before,r.after);assert.equal(r.before.round,old.frame.round);
-    for(const key of ['frame','input','bundle','edition','revision','fault'])assert.deepEqual(now[key],old[key],key);
+    for(const key of ['input','fault'])assert.deepEqual(now[key],old[key],key);
     assert.equal(now.mounts,1);assert.ok(now.sameBody&&now.sameCallbacks&&r.sameCallbacks&&r.sameBody);
-    assert.deepEqual(now.latestReports.game,old.latestReports.game,'native save must not publish a game release');
-    assert.equal(r.session,old.reports.at(-1).session);assert.equal(r.appliedBundle,old.bundle);
-    assert.equal(r.activeRenderHash,now.render.hash);
+    assert.equal(r.session,old.reports.at(-1).session);assert.equal(r.appliedBundle,now.bundle);
+    assert.equal(r.activeRenderHash,now.render.hash);assert.equal(now.render.backend,old.render.backend);
+    if(game===undefined){
+      for(const key of ['frame','bundle','edition','revision'])assert.deepEqual(now[key],old[key],key);
+      assert.deepEqual(now.latestReports.game,old.latestReports.game,'native save must not publish a game release');
+    }else{
+      const restored=now.latestReports.game;
+      assert.ok(['direct','migrated'].includes(restored.kind),JSON.stringify(restored));assert.equal(restored.stage,'applied');
+      assert.equal(restored.session,r.session);assert.equal(restored.appliedBundle,now.bundle);
+      assert.equal(restored.activeRenderHash,offered,'game receipt must include the paired whole scene');
+      assert.equal(now.edition,old.edition+1);assert.ok(now.revision>old.revision);
+      const {partsProbe,...restoredFrame}=old.frame;
+      assert.equal(partsProbe,1);assert.deepEqual(now.frame,restoredFrame,'restore the starter view on the same paused game');
+    }
     if(kind==='retained'){
       assert.match(r.detail,/intentional candidate update failure/);assert.deepEqual(now.render,old.render);
     }else{assert.equal(now.render.hash,offered);assert.notEqual(now.render.contextId,old.render.contextId);}
+    return now;
   }));
 }
 // Read compositor screenshots, not WebGL's transient back buffer or adapter diagnostics.
@@ -195,7 +208,7 @@ function assertPlayerVisible(picture,frame,dimension){
 async function verifyThree(project,dimension,cameraType){
   const starterSource=await readFile(path.join(project.dir,'render-scene.mjs'),'utf8');
   const gameSource=await readFile(path.join(project.dir,'game.mjs'),'utf8');
-  const backends=['webgpu','webgl2'],pages=[],lanes=[],before=[];
+  const backends=['webgpu','webgl2'],pages=[],initial=[],before=[];
   for(const backend of backends){
     const p=await open(project,backend,dimension);pages.push(p);
     if(dimension==='2d'){
@@ -205,34 +218,34 @@ async function verifyThree(project,dimension,cameraType){
       }
     }
     const lane=await moveAndPause(p,320);assert.equal(lane.render.hash,hash(starterSource));
-    assertPlayerVisible(await pixels(p),lane.frame,dimension);
+    assertPlayerVisible(await pixels(p),lane.frame,dimension);initial.push(lane);
   }
   await verifyRenderParts({project,pages,dimension,starter:starterSource,inspect,publish,hash,pixels,gameSource});
-  const legacy=legacyStarter(starterSource),starter=hash(legacy);
-  await publish(project,'render-scene.mjs',legacy,gameSource);
-  // Removing renderParts from an active parts scene is a rejected skeleton change.
-  for(const p of pages){
-    await p.waitForFunction(expected=>window.gameLab.inspect().latestReports.render?.renderHash===expected,starter);
-    assert.equal((await inspect(p)).latestReports.render.kind,'retained');
-    await p.close();
-  }
-  pages.length=0;
-  for(const backend of backends){
-    const p=await open(project,backend,dimension);pages.push(p);
-    const lane=await moveAndPause(p,320);assert.equal(lane.render.hash,starter);lanes.push(lane);
+  const legacy=legacyStarter(starterSource),legacyHash=hash(legacy);
+  // Restore the gameplay source and replace the parts scene in the same publication.
+  const lanes=await swap(project,pages,legacy,'paint','render.applied',gameSource);
+  for(const [i,p] of pages.entries()){
+    const lane=lanes[i];assert.equal(lane.bundle,initial[i].bundle);assert.equal(lane.render.parts,undefined);
+    assert.equal(lane.frame.phase,'paused');assert.ok(lane.frame.steps>0);
     const picture=await pixels(p);assertPlayerVisible(picture,lane.frame,dimension);before.push(picture);
   }
-  await swap(project,pages,variant(starter,cameraType),'paint','render.applied');
+  // A render-only return to the parts starter must rebuild the scene on these same pages.
+  const restored=await swap(project,pages,starterSource,'paint','render.applied');
+  for(const [i,p] of pages.entries()){
+    assert.deepEqual(restored[i].render.parts,initial[i].render.parts);
+    assertPlayerVisible(await pixels(p),restored[i].frame,dimension);
+  }
+  await swap(project,pages,variant(legacyHash,cameraType),'paint','render.applied');
   const after=await Promise.all(pages.map(pixels));
   for(const [i,picture] of after.entries()){
     const [r,g,b]=picture.background;assert.ok(r>140&&r>2*g&&r>2*b,`native scene background: ${picture.background}`);
     assertPlayerVisible(picture,lanes[i].frame,dimension);assert.notEqual(before[i].digest,picture.digest);
   }
-  await swap(project,pages,variant(starter,cameraType,true),'retained','render.preflight');
+  await swap(project,pages,variant(legacyHash,cameraType,true),'retained','render.preflight');
   for(const [i,p] of pages.entries()){
     assert.equal((await pixels(p)).digest,after[i].digest,'every paused board pixel must survive rejection');
     const {frame,revision}=lanes[i];
-    console.log(`PASS ${dimension}/${backends[i]} ${cameraType}: round=${frame.round}, steps=${frame.steps}, x=${frame.player.x}, score=${frame.score}, revision=${revision}, mounts=1, identities preserved; render.applied → render.preflight retained RGBA=${after[i].digest.slice(0,16)}`);
+    console.log(`PASS ${dimension}/${backends[i]} ${cameraType}: round=${frame.round}, steps=${frame.steps}, x=${frame.player.x}, score=${frame.score}, revision=${revision}, mounts=1, identities preserved; parts → legacy (GPU ${lanes[i].render.contextId}) → parts (GPU ${restored[i].render.contextId}); render.preflight retained RGBA=${after[i].digest.slice(0,16)}`);
     if(dimension==='3d'&&backends[i]==='webgl2'){
       const game=await readFile(path.join(project.dir,'game.mjs'),'utf8');
       await verifyHudUpgrade(p,game,source=>publish(project,'game.mjs',source));

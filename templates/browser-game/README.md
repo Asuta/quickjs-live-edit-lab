@@ -93,7 +93,9 @@ Remove-Item -LiteralPath .scene-hold
 
 Three.js 项目在开局前初始化 WebGPU 或 WebGL 2。两者均不可用时，页面会显示设备要求，回执为 `boot-error / boot.graphics`。Three.js 模块随项目的 npm 依赖安装，由本机开发服务器提供。
 
-起步模板的 `createScene({THREE, renderer, surface, resources, signal})` 创建持久的 `scene`、`camera` 和可选的命名锚点 `anchors`，返回 `{scene, camera, anchors, update(frame)}`。例如角色的锚点 `actor` 跟随玩法坐标，角色模型由 `player` 部件绘制。改灯光时只改 `createLamp`。提交后沿用当前 GPU 上下文、相机、角色模型和轨道资源。直接编辑持久骨架会收到拒绝回执，旧画面继续显示。把需要反复调整的对象放进部件。
+起步模板的 `createScene({THREE, renderer, surface, resources, signal})` 创建 `scene`、`camera` 和可选的命名锚点 `anchors`，返回 `{scene, camera, anchors, update(frame)}`。例如角色的锚点 `actor` 跟随玩法坐标，角色模型由 `player` 部件绘制。只改 `createLamp` 时，宿主沿用当前 GPU 上下文、相机、角色模型和轨道资源。
+
+修改根场景（包括单独导出的 `createRenderRoot`）或它依赖的辅助函数时，宿主在独立的 GPU 上下文中创建候选场景。资源就绪后，宿主按相同部件名交接当前 `state` 的副本，用最新玩法帧试画，通过后才释放旧场景。局号、分数和输入继续沿用。需要在场景重建后延续的视角或轨迹，应存入玩法帧或对应部件的 `state`。两种渲染模块格式也可以在同一局里互切，只有新旧两版都声明的同名部件才能交接历史。
 
 `renderParts` 的键是稳定的部件名，值引用同一文件内的顶层函数。可在模块顶层声明纯标量常量或扁平的标量数组、对象，通过固定下标或属性读取。静态导入应带绑定并指向服务器已映射的 JS 路径。同文件的顶层 helper 可直接调用，也可传给数组字面量的标准回调方法；其他对象上的回调用 `x => helper(x)` 明确依赖。把可变集合、材质、纹理放在工厂内。动态模块依赖、向外传递函数引用或写入顶层集合会被拒绝。下面的 `marker` 可以加进模板现有的导出表。它在 `actor` 上显示一个球，颜色取决于本局角色到过的最右位置。每个部件都有自己的 `group`、`resources` 和可克隆的普通对象 `state`。
 

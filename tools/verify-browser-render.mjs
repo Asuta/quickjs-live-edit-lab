@@ -55,7 +55,6 @@ async function start() {
   assert.equal(JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8')).scripts.start, 'node server.mjs');
   await wireEditor();
   // This gate exercises whole-scene factories, including async setup and disposal.
-  // Start in that protocol so switching away from a persistent skeleton is never required.
   await writeFile(moduleFile, fixture({update:''}));
   server = spawn(process.execPath, ['server.mjs'], {cwd:project, env:{...env, PORT:'0'}, stdio:['ignore','pipe','pipe']});
   url = await new Promise((resolve, reject) => {

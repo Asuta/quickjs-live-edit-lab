@@ -46,7 +46,7 @@ Three.js 项目使用本地安装的锁定版本。浏览器在开局前尝试 W
 
 页面回执的 `byChannel.game` 和 `byChannel.render` 分别保留最近一次结果。`/status` 的 `reports` 可按会话和通道查询，未标通道的记录属于玩法。`render.hash` 是服务器发布的画法版本，回执的 `activeRenderHash` 是页面实际使用的版本。
 
-新建 Three.js 项目将 `scene`、`camera` 和命名锚点保存在 `createScene` 骨架中，用 `export const renderParts = {track: createTrack, player: createPlayer, lamp: createLamp}` 声明独立部件。改灯光沿用同一 GPU 上下文和已有角色模型。改同名部件时，它的工厂接收历史 `state` 的副本，可验证、转换或拒绝数据。共享 helper 的更改会影响使用它的部件。直接编辑持久骨架会拒绝热换并保留旧画面，常改对象应放进部件。完整示例见[生成项目的部件说明](<templates/browser-game/README.md#threejs-项目的原生浏览器画法>)。
+新建 Three.js 项目将 `scene`、`camera` 和命名锚点保存在 `createScene` 骨架中，用 `export const renderParts = {track: createTrack, player: createPlayer, lamp: createLamp}` 声明独立部件。改灯光沿用同一 GPU 上下文和已有角色模型。改同名部件时，它的工厂接收历史 `state` 的副本，可验证、转换或拒绝数据。共享 helper 的更改会影响使用它的部件。修改根场景或它调用的辅助函数时，宿主在独立的 GPU 上下文中创建新场景，用当前玩法帧和同名部件的 `state` 副本试画。验证通过后切换画面，失败时沿用原局和旧画面。完整示例见[生成项目的部件说明](<templates/browser-game/README.md#threejs-项目的原生浏览器画法>)。
 
 旧式只导出 `createScene({THREE, renderer, surface, resources, signal})` 的模块仍可整场景热换，实例内的历史随实例重建。原生模块直接产生的 DOM、全局或网络副作用不在回滚范围。
 
