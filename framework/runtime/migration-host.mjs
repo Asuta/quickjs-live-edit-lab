@@ -26,8 +26,7 @@ function sameDeclaration(actual,expected){
 // User code lives entirely in a disposable, interrupt-budgeted QuickJS painter. Its arguments
 // arrive by JSON and are frozen recursively there. Validate before stringify (e.g. NaN -> null,
 // undefined -> missing), then independently check the allowlist and ABI limits in the host.
-function painterSource(fn){return `${fn}
-export function draw(scene,target){
+const migrationAdapter=`export function draw(scene,target){
   const freeze=o=>{if(o&&typeof o==='object'){for(const k of Object.keys(o))freeze(o[k]);Object.freeze(o);}return o;};
   const proto=Object.prototype, getProto=Object.getPrototypeOf, keys=Reflect.ownKeys,
     desc=Object.getOwnPropertyDescriptor, create=Object.create, setProto=Object.setPrototypeOf,
@@ -43,14 +42,22 @@ export function draw(scene,target){
     out[k]=v;
   }
   return setProto([out],null);
-}`;}
+}`;
+function openPlanner(shadow,offer){
+  const {migrationSource,migrationPrefix}=offer;
+  if(typeof shadow.newMigrationPlanner!=='function')return shadow.newPainter(`${migrationSource}\n${migrationAdapter}`);
+  // Prior servers sent only a function slice. Identify those coordinates as slice-relative.
+  const original=typeof migrationPrefix==='string',file=original?'migration.mjs':'migration-declaration.mjs';
+  const module=original?migrationPrefix+migrationSource:`${migrationSource}\nexport {migrate};`;
+  return shadow.newMigrationPlanner(module,file,`import {migrate} from './${file}';\n${migrationAdapter}`);
+}
 export function planMigration(shadow,offer,active,before,targetFrame){
   const from=declaration(before).version,to=declaration(targetFrame),ran=to.version>from;
   const migration={from,to:to.version,ran,fields:[],hash:offer.migrationHash};
   if(to.version<from)throw Error(`不能降级业务数据版本 ${from} → ${to.version}`);
   let statePatch={};
   if(ran){
-    const planner=shadow.newPainter(painterSource(offer.migrationSource));
+    const planner=openPlanner(shadow,offer);
     try{
       const result=planner.draw({...before,hash:active.hash,dataVersion:from},
         {...targetFrame,hash:offer.hash,dataVersion:to.version});
@@ -121,7 +128,7 @@ export async function applyRelease({offer,active,vm,lane,engine,owned,painter,ca
   }catch(e){
     if(!isCurrent()&&!installed)return;
     if(prepared){vm.abort();prepared=false;}
-    if(installed)freeze(e);
+    if(installed)freeze(e,`publish.${stage}`);
     report({kind:installed?'installed-error':'retained',stage,detail:String(e?.message??e),before,
       after:installed?next:before,listenerDelta:installed?tx?.delta:null,migration});
   }finally{

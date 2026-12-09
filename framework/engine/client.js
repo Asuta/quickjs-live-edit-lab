@@ -61,18 +61,48 @@ async function createEngine(wasm, modules, {shadow = false} = {}) {
   function run(hook, call) {
     if (!shadow) return call();
     check(ex.arcade_shadow_begin());
-    try { return call(); }
-    finally { if (ex.arcade_shadow_exhausted()) throw Error(`shadow ${hook}: execution budget exhausted`); }
+    let result;
+    const exhausted = `shadow ${hook}: execution budget exhausted`;
+    try { result = call(); }
+    catch (error) {
+      if (ex.arcade_shadow_exhausted()) throw Error(`${exhausted}\n${error.message}`);
+      throw error;
+    }
+    if (ex.arcade_shadow_exhausted()) throw Error(exhausted);
+    return result;
+  }
+  function painterHandle(result) {
+    const id = check(result);
+    let disposed = false;
+    return {
+      draw(frame, surface) {
+        if (disposed) throw Error('renderer disposed');
+        return string(JSON.stringify({frame, surface}), p => {
+          const out = ex.arcade_paint_draw(id, p);
+          if (!out) throw Error(text(ex.binding_error()));
+          return JSON.parse(text(out));
+        });
+      },
+      close() {
+        if (!disposed) { ex.arcade_paint_drop(id); disposed = true; }
+      },
+    };
   }
   function snapshot(id) {
-    const f=JSON.parse(text(ex.held_snapshot(id)));
+    const p=(ex.held_snapshot_checked ?? ex.held_snapshot)(id);
+    if (!p) throw Error(text(ex.binding_error()));
+    const f=JSON.parse(text(p));
     if (shadow && f===null) throw Error(text(ex.binding_error()) || 'shadow view returned null');
     return f;
   }
   check(ex.studio_init());
+  let gameFile;
   try {
-    for (const m of modules) run('module',()=>check(string(m.file, (f) =>
-      string(m.source, (s) => ex.studio_module(f, s, m.plainGame ? 3 : m.game ? 1 : 0, m.coordinates ? 1 : 0)))));
+    for (const m of modules) {
+      if (m.plainGame || m.game) gameFile ??= m.file;
+      run('module',()=>check(string(m.file, (f) =>
+        string(m.source, (s) => ex.studio_module(f, s, m.plainGame ? 3 : m.game ? 1 : 0, m.coordinates ? 1 : 0)))));
+    }
     check(ex.studio_start(0));
   } catch (e) { ex.studio_close(); throw e; }
   let serial = 0;
@@ -80,16 +110,16 @@ async function createEngine(wasm, modules, {shadow = false} = {}) {
     shadowBudgeted: !!shadow,
     migrationProtocol: ex.arcade_migration_protocol?.() ?? 0,
     candidate(source) {
+      const file = `${gameFile}?revision=${++serial}`;
       return check(
-        string('author-' + ++serial + '.mjs', (f) =>
+        string(enc.encode(file).length <= 128 ? file : `author-${serial}.mjs`, (f) =>
           string(source, (s) => ex.studio_module(f, s, 2, 0)),
         ),
       );
     },
-    newPainter(source) {
-      const id=check(string(source,ex.arcade_paint_open));let disposed=false;
-      return {draw(frame,surface){if(disposed)throw Error('renderer disposed');return string(JSON.stringify({frame,surface}),p=>{const out=ex.arcade_paint_draw(id,p);if(!out)throw Error(text(ex.binding_error()));return JSON.parse(text(out))})},close(){if(!disposed){ex.arcade_paint_drop(id);disposed=true}}};
-    },
+    newPainter(source) { return painterHandle(string(source, ex.arcade_paint_open)); },
+    newMigrationPlanner: ex.arcade_migration_open && ((policy, file, adapter) => painterHandle(
+      string(policy, p => string(file, f => string(adapter, a => ex.arcade_migration_open(p, f, a)))))),
     preparedViewData(id){const n=check(ex.arcade_export_view(id));return new Uint8Array(ex.memory.buffer,ex.arcade_copy_buffer(),n).slice()},
     projectView(id,bytes){
       if (!shadow) throw Error('projection requires a disposable bounded shadow');

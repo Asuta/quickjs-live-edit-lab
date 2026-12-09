@@ -44,6 +44,8 @@ Three.js 项目使用本地安装的锁定版本。浏览器在开局前尝试 W
 
 模块导出 `createScene({THREE, renderer, surface, resources, signal})`，可以异步准备资源，返回 `{scene, camera, update(frame), dispose?}`。`update` 同步接收玩法帧的副本，可能对同一帧执行多次。用 `resources.own()` 登记可释放的资源，或用 `resources.defer()` 登记清理函数。宿主驱动时钟并呈现画面。原生模块是可信的浏览器项目代码；它直接产生的 DOM、全局或网络副作用不在回滚范围。粒子和镜头平滑等实例内历史随实例重建。哈希跟踪入口文件，固定路径的辅助模块仍遵循浏览器模块缓存规则。
 
+开发服务器在 `/status` 同时返回各会话的发布回执和运行时故障摘要。`/faults` 提供触发阶段、当时的版本、键码（如适用）、原始堆栈及恢复记录。查询和本地历史保留规则见[模板说明](<templates/browser-game/README.md#查游戏运行时错误>)。
+
 ## 从哪里改
 
 | 生成项目的文件 | 用途 |

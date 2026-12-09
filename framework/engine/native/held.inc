@@ -14,7 +14,21 @@ static int open_held(const char *label){
     snprintf(labels[i],sizeof labels[i],"%s",label);return i;
 }
 int held_key(int i,const char *key){if(i<0||i>=count||JS_IsUndefined(held_input[i]))return -1;JSValue arg=JS_NewString(cx,key);JSValue r=JS_Call(cx,held_input[i],JS_UNDEFINED,1,&arg);JS_FreeValue(cx,arg);if(JS_IsException(r)){capture_error();return -2;}JS_FreeValue(cx,r);return 0;}
-const char *held_snapshot(int i){if(i<0||i>=count)return "null";JSValue r=JS_Call(cx,held_view[i],JS_UNDEFINED,0,NULL);if(JS_IsException(r)){capture_error();return "null";}JSValue j=JS_JSONStringify(cx,r,JS_UNDEFINED,JS_UNDEFINED);size_t n=0;const char *s=JS_ToCStringLen(cx,&n,j);int ok=s&&n<sizeof frame_json;if(ok){memcpy(frame_json,s,n);frame_json[n]=0;}else snprintf(output,sizeof output,"view cannot be encoded within the frame limit");JS_FreeCString(cx,s);JS_FreeValue(cx,j);JS_FreeValue(cx,r);return ok?frame_json:"null";}
+const char *held_snapshot_checked(int i){
+    if(i<0||i>=count)return "null";
+    JSValue view=JS_Call(cx,held_view[i],JS_UNDEFINED,0,NULL);
+    if(JS_IsException(view)){capture_error();return NULL;}
+    JSValue json=JS_JSONStringify(cx,view,JS_UNDEFINED,JS_UNDEFINED);
+    JS_FreeValue(cx,view);
+    if(JS_IsException(json)){capture_error();return NULL;}
+    size_t n=0;const char *s=JS_ToCStringLen(cx,&n,json);
+    int ok=s&&n<sizeof frame_json;
+    if(ok){memcpy(frame_json,s,n);frame_json[n]=0;}
+    else if(!s)capture_error();
+    else snprintf(output,sizeof output,"view cannot be encoded within the frame limit");
+    JS_FreeCString(cx,s);JS_FreeValue(cx,json);return ok?frame_json:NULL;
+}
+const char *held_snapshot(int i){const char *result=held_snapshot_checked(i);return result?result:"null";}
 int identities(int i){if(i<0||i>=count)return 0;JSValue v=JS_GetPropertyStr(cx,lanes[i].game,"view"),k=JS_GetPropertyStr(cx,lanes[i].game,"input");int same=JS_IsStrictEqual(cx,v,held_view[i])&&JS_IsStrictEqual(cx,k,held_input[i]);JS_FreeValue(cx,k);JS_FreeValue(cx,v);return same&&same_callback(i);}
 int mount_count(void){JSValue g=JS_GetGlobalObject(cx),v=JS_GetPropertyStr(cx,g,"starts");int32_t n=-1;JS_ToInt32(cx,&n,v);JS_FreeValue(cx,v);JS_FreeValue(cx,g);return n;}
 int binding_revision(void){return revision;}

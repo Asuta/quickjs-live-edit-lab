@@ -1,7 +1,7 @@
 import {createSurface} from '/canvas.mjs';
 import {createHud,validateHud} from '/hud.mjs';
 import {createListenerHost} from '/listener-host.mjs';
-import {createInputHost,releaseSummary} from '/input-host.mjs';
+import {captureInput,createInputHost,mergeInput,releaseSummary} from '/input-host.mjs';
 import {createStyleHost} from '/style-host.mjs';
 
 // Presentation only: lifetime and ordering do not consult the VM or the gameplay clock.
@@ -25,6 +25,51 @@ function sceneFallback(previous,offer){
 }
 
 const $=id=>document.getElementById(id);
+function errorMessage(e){return (typeof e?.message==='string'?e.message:typeof e==='string'?e:'')||'未知运行错误';}
+function createFaultReporter(session){
+  // Each failing path persists independently until that path recovers.
+  const issues=new Map(),queue=[];
+  let sequence=0,sending=false,retryTimer=null,retryDelay=250;
+  async function deliver(){
+    if(sending||!queue.length)return;
+    clearTimeout(retryTimer);retryTimer=null;
+    sending=true;
+    while(queue.length){
+      try{
+        const response=await fetch('/fault',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(queue[0]),keepalive:true,signal:AbortSignal.timeout(5000)});
+        if(response.ok||(response.status>=400&&response.status<500&&![408,429].includes(response.status))){queue.shift();retryDelay=250;continue;}
+      }catch{}
+      // Boot can fail before EventSource exists. Keep a single retry scheduled while the page is open.
+      retryTimer=setTimeout(deliver,retryDelay);retryDelay=Math.min(retryDelay*2,30000);
+      break;
+    }
+    sending=false;
+  }
+  function send(data){
+    const record={session,seq:++sequence,at:Date.now(),...data};
+    // During an outage retain the in-flight event and the latest transition for every issue.
+    if(queue.length>=64){
+      for(let i=queue.length-1;i>0;i--)if(queue[i].issue===data.issue)queue.splice(i,1);
+    }
+    queue.push(record);if(retryTimer===null)void deliver();
+  }
+  return {
+    retry:deliver,
+    failed(key,stage,e,context){
+      // Unprintable bytes expand up to sixfold when JSON-escaped. Keep traces under the POST limit.
+      const text=(value,limit)=>value.slice(0,limit).toWellFormed().replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,'�');
+      const previous=issues.get(key);
+      const data={...context,issue:key,state:'failed',stage,message:text(errorMessage(e),2048),stack:typeof e?.stack==='string'?text(e.stack,4096):undefined};
+      if(previous&&previous.stage===stage&&previous.bundle===data.bundle&&previous.renderHash===data.renderHash&&previous.inputHash===data.inputHash&&previous.message===data.message&&previous.code===data.code&&previous.eventType===data.eventType)return;
+      issues.set(key,data);send(data);
+    },
+    recovered(key,context){
+      const prior=issues.get(key);
+      if(!issues.delete(key))return;
+      send({...context,issue:key,state:'recovered',stage:prior.stage,message:'运行已恢复'});
+    },
+  };
+}
 async function load(url){const r=await fetch(url);if(!r.ok)throw Error(`${url}: HTTP ${r.status}`);return r;}
 async function openSurface(board,dimension,renderer,renderOffer){
   if(dimension!=='2d'&&dimension!=='3d')throw Error(`未知游戏维度：${dimension}`);
@@ -36,13 +81,13 @@ async function openSurface(board,dimension,renderer,renderOffer){
   throw Error(`不支持的渲染配置：${dimension} / ${renderer}`);
 }
 
-async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close){
+async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close,diagnostics){
   const browserRender=renderer==='three';
   const [wasm,first]=await Promise.all([load('/engine.wasm').then(r=>r.arrayBuffer()),load('/scene').then(r=>r.json())]);
   Object.assign(bootstrap,{stage:'boot.protocol',protocol:first?.protocol,bundle:first?.bundle});
   if(first?.protocol!==3)throw Error('需要场景协议 3，无法使用旧宿主');
   const {requireOffer,requireMigrationEngine,declaration,applyRelease}=await import('/migration-host.mjs');
-  requireOffer(first);bootstrap.stage='boot.graphics';
+  requireOffer(first);bootstrap.stage='boot.graphics';bootstrap.renderHash=browserRender?first.render?.hash:first.paintHash;
   const original=$('board'),display=await openSurface(original,dimension,renderer,first.render),session=bootstrap.session;
   onClose(()=>display.close?.());
   const board=display.board??original;
@@ -62,7 +107,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   let active=first,painter=vm.newPainter(first.paintSource),edition=1,seq=0,seen=first.bundle,frame;
   onClose(()=>{void pending.then(()=>painter.close());});
   let raf=null,last=null,debt=0,closed=false,fault=null,holding=false,inFrame=false;
-  let pendingFrame=null; // Most recent input projection; frame is the last successful presentation.
+  let pendingFrame=null,pendingInput; // Most recent input projection; frame is the last successful presentation.
   const deferredInput=[], latestReports={};
   onClose(()=>{closed=true;stop();deferredInput.length=0;});
   const hud=$('game-hud'),presentHud=hud&&createHud(hud),legacyScore=$('score');
@@ -83,15 +128,17 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     if(raf===null&&!inFrame)raf=requestAnimationFrame(loop);
   }
   function hold(){holding=true;stop();}
+  function replayDeferredInput(){
+    if(!holding&&!closed&&!fault)for(const {signal,metadata} of deferredInput.splice(0))command(signal,undefined,metadata);
+  }
   function resume(){
-    holding=false;
-    if(!closed&&!fault)for(const event of deferredInput.splice(0))command(event);
-    clock();
+    holding=false;replayDeferredInput();
+    clock();resumed();
   }
   const touchButtons=[...document.querySelectorAll('[data-hold]')].filter(b=>!hud?.contains(b));
   function syncFrame(f){
     // Retiring a held HUD button may deliver a release and schedule another frame.
-    frame=f;pendingFrame=null;
+    frame=f;pendingFrame=null;pendingInput=undefined;
     const pressed=Array.isArray(f.pressedControls)?f.pressedControls:[];
     presentHud?.(f.hud,pressed);
     for(const b of touchButtons)b.classList.toggle('pressed',pressed.includes(b.dataset.hold));
@@ -101,54 +148,94 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     $('pause').disabled=f.phase!=='playing'&&f.phase!=='paused';$('pause').textContent=f.phase==='paused'?'继续':'暂停';
     onFrame?.(f);clock();
   }
-  class DrawError extends Error {}
+  class DrawError extends Error {
+    constructor(cause,failedFrame){super(errorMessage(cause),{cause});this.frame=failedFrame;}
+  }
+  const adapterFailures=new Set();
+  let pausedStage;
+  function context(extra,lastFrame=pendingFrame??frame){
+    return {bundle:active.bundle,inputHash:inputHost.inspect()?.active??undefined,renderHash:browserRender?display.inspect().hash:active.paintHash,
+      round:Number.isSafeInteger(lastFrame?.round)?lastFrame.round:undefined,
+      steps:Number.isSafeInteger(lastFrame?.steps)?lastFrame.steps:undefined,...extra};
+  }
+  function resumed(){if(!holding&&!fault&&pausedStage){pausedStage=null;diagnostics.recovered('runtime',context());}}
   function presentLive(f){
     checkFrame(active,f);
     try{display.stage(browserRender?f:painter.draw(f,display.surface));display.present();}
-    catch(e){throw new DrawError(e.message,{cause:e});}
+    catch(e){throw new DrawError(e,f);}
     syncFrame(f);
   }
   function render(){presentLive(vm.frame(lane));}
-  function freeze(e){fault=e instanceof DrawError?'render':'game';stop();$('notice').textContent='运行出错，保留最后画面：'+e.message;}
+  function freeze(e,stage='game.frame',extra,privateInput=false){
+    if(closed)return;
+    const drawing=e instanceof DrawError;
+    fault=drawing?'render':'game';pausedStage=drawing&&!stage.startsWith('publish.')?'render.draw':stage;
+    diagnostics.failed('runtime',pausedStage,privateInput?'文本输入处理失败':drawing?e.cause:e,context(extra,drawing?e.frame:undefined));
+    stop();$('notice').textContent='运行出错，保留最后画面：'+errorMessage(e);
+  }
   function loop(now){
+    let stage='input.beforeFrame',metadata;
     raf=null;inFrame=true;
     try{
       if(closed||fault||holding||document.hidden)return;
       inputHost.flush(); // Sample batched devices before this turn's fixed ticks, not in a second rAF.
       if(closed||fault||holding||document.hidden)return;
+      metadata=pendingInput;
       let f=pendingFrame??frame,shouldPresent=pendingFrame!==null;
       if(f.phase==='playing'){
         const step=1000/60;debt+=last===null?0:Math.min(now-last,step*4);last=now;
         while(debt>=step&&f.phase==='playing'){
-          debt-=step;vm.tick(lane);f=vm.frame(lane);shouldPresent=true;
+          debt-=step;stage='game.tick';vm.tick(lane);stage='game.frame';f=vm.frame(lane);shouldPresent=true;
         }
       }
       // Only ordinary live draws are coalesced; boot, editor and validated releases still
       // present synchronously before reporting success. Paused input gets one display turn.
-      if(shouldPresent)presentLive(f);
-    }catch(e){freeze(e);}finally{inFrame=false;clock();}
+      stage='game.frame';if(shouldPresent)presentLive(f);
+    }catch(e){freeze(e,stage,metadata?.fields,metadata?.privateInput);}finally{inFrame=false;clock();}
   }
-  function command(signal){
+  function command(signal,event,metadata){
     if(closed)return;
-    if(holding){deferredInput.push(signal);return;}
-    // Keep releases/blur received while drawing was broken, so keys cannot stick after a repair.
+    metadata??=captureInput(event??{type:signal==='clear'?'clear':undefined});
+    if(holding){deferredInput.push({signal,metadata});return;}
+    // Keep keyups and the retired adapter's final clear until its replacement can run them.
     if(fault){
-      if(fault==='render'&&(signal==='clear'||['clear','keyup','pointerup','pointercancel','lostpointercapture'].includes(signal?.type)))deferredInput.push(signal);
+      if((fault==='render'||pausedStage==='input.beforeFrame')&&(signal==='clear'||['clear','keyup','pointerup','pointercancel','lostpointercapture'].includes(signal?.type)))deferredInput.push({signal,metadata});
       return;
     }
+    let stage='game.input';
     try{
       vm.key(lane,typeof signal==='string'?signal:JSON.stringify(signal));
-      const next=vm.frame(lane);checkFrame(active,next);
+      stage='game.frame';const next=vm.frame(lane);checkFrame(active,next);
       if(next.phase!==(pendingFrame??frame)?.phase){last=null;debt=0;}
-      pendingFrame=next;clock();
-    }catch(e){freeze(e);}
+      pendingFrame=next;pendingInput=mergeInput(pendingInput,metadata);clock();
+    }catch(e){freeze(e,stage,metadata.fields,metadata.privateInput);}
   }
   const releaseFeed=createReleaseFeed($('release-feed'));onClose(()=>releaseFeed.close());
   const inputHost=createInputHost({board,command,captureKey:code=>(pendingFrame??frame)?.captureKeys?.includes(code)??false,
     primary:$('primary'),pause:$('pause'),reset:$('reset'),touchButtons,hud},r=>{
       $('input-state').textContent=`${r.kind} · ${r.active?.slice(0,8)??'—'} · ${r.detail}`;
       if(r.kind==='applied'&&r.offered===r.active)releaseFeed.add(r.summary??'输入已更新');
-    },clock);
+      if(r.kind==='boot'||r.kind==='applied'){
+        diagnostics.recovered('input.install',context());
+        for(const issue of adapterFailures)diagnostics.recovered(issue,context());
+        adapterFailures.clear();
+        if(pausedStage==='input.beforeFrame'){
+          fault=null;replayDeferredInput();
+          try{
+            if(!fault&&!holding){render();resumed();$('notice').textContent='输入已更新，当前局已恢复';}
+          }catch(e){freeze(e);}
+        }
+      }
+    },clock,{
+      unavailable:e=>diagnostics.failed('input.install','input.install',e,context()),
+      eventFailed(issue,e,metadata){
+        adapterFailures.add(issue);
+        diagnostics.failed(issue,'input.event',metadata.privateInput?'文本输入处理失败':e,context(metadata.fields));
+      },
+      eventSucceeded(issue,metadata){
+        adapterFailures.delete(issue);diagnostics.recovered(issue,context(metadata.fields));
+      },
+    });
   onClose(()=>inputHost.close());
   const snapshot=f=>f&&({phase:f.phase,round:f.round,steps:f.steps,score:f.score,dataVersion:f.dataVersion??1});
   let receiptSequence=0;
@@ -192,7 +279,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
         stageFrame:browserRender?(p,target,f)=>{checkFrame(target,f);return graphics.validate(f);}:stage,
         present(f){
           try{if(graphics)graphics.commit();else display.present();}
-          catch(e){throw new DrawError(e.message,{cause:e});}
+          catch(e){throw new DrawError(e,f);}
           syncFrame(f);
         },freeze,
         install(next,trial,decl){
@@ -206,11 +293,13 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
             if(current()){seen=null;r.before??=frame;r.after??=frame;}
           }
           result=r;receipt(offer,r,current()?previous:null);
+          if(r.stage==='applied')resumed();
         }});
       return result;
     }finally{graphics?.close();}
   }
-  render();const tx=owned.prepare(first.bindings);tx.commit();receipt(first,{kind:'boot',stage:'boot',detail:'场景已就绪',after:frame,listenerDelta:tx.delta});
+  bootstrap.stage='boot.present';render();bootstrap.stage='boot.listeners';
+  const tx=owned.prepare(first.bindings);tx.commit();receipt(first,{kind:'boot',stage:'boot',detail:'场景已就绪',after:frame,listenerDelta:tx.delta});
   let releasePending=false,editorRevision=new AbortController();
   const enqueue=fn=>{const result=pending.then(()=>{if(closed)throw Error('场景已关闭');return fn();});pending=result.catch(()=>{});return result;};
   async function previewThree(f,signal){
@@ -225,11 +314,13 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     const trial=vm.newPainter(active.paintSource);
     try{stage(trial,active,f);}finally{trial.close();}
   }
+  bootstrap.stage='boot.attach';
   const detach=attach?.({vm,lane,session,board,available:()=>!closed&&!fault&&!releasePending,activeBundle:()=>active.bundle,
     hold:()=>{hold();return resume;},readFrame:()=>vm.frame(lane),preview:browserRender?previewThree:previewCanvas,render,freeze,enqueue});
   if(detach!==undefined&&typeof detach!=='function')throw Error('attach 必须同步登记，并返回清理函数或 undefined');
   if(detach)onClose(detach);
-  const stream=new EventSource('/host-events');onClose(()=>stream.close());
+  bootstrap.stage='boot.subscribe';
+  const stream=new EventSource(`/host-events?session=${encodeURIComponent(session)}`);onClose(()=>stream.close());
   const styleHost=createStyleHost(result=>{
     receipt(active,{...result,before:frame,after:frame});
     if(result.stage==='style.applied')releaseFeed.add('样式已更新');
@@ -256,11 +347,11 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
         hold();f=vm.frame(lane);checkFrame(active,f);await graphics.validate(f);signal.throwIfAborted();
         graphics.commit();installed=true;
         if(fault==='render')fault=null;
-        syncFrame(f);report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);
+        syncFrame(f);resumed();report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);
         if(previousHash!==offer.hash)releaseFeed.add(releaseLabels.paintHash);
       }catch(e){
         if(!signal.aborted){
-          if(installed)freeze(e);
+          if(installed)freeze(e,'publish.render.present');
           report({kind:installed?'installed-error':'retained',stage,detail:String(e.message??e)},f??frame);
         }
       }finally{graphics?.close();}
@@ -302,7 +393,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     });
   }
   stream.addEventListener('input',e=>void inputHost.update(JSON.parse(e.data)));
-  stream.onopen=()=>{$('network').textContent='热更新已连接';};stream.onerror=()=>{$('network').textContent='重连中 · 可继续玩';};
+  stream.onopen=()=>{void diagnostics.retry();$('network').textContent='热更新已连接';};stream.onerror=()=>{$('network').textContent='重连中 · 可继续玩';};
   document.addEventListener('visibilitychange',clock);onClose(()=>document.removeEventListener('visibilitychange',clock));
   window.gameLab={inspect:()=>({frame:vm.frame(lane),surface:display.surface,input:inputHost.inspect(),...(browserRender?{render:display.inspect()}:{}),edition,bundle:active.bundle,revision:vm.revision(),mounts:vm.starts(),
     sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),fault,latestReports:structuredClone(latestReports),reports:structuredClone(reports)})};
@@ -319,9 +410,11 @@ export async function startPlayer(options={}){
       try{dispose();}catch(error){console.error('场景资源释放失败',error);}
     }
   }
-  try{await boot(options,bootstrap,dispose=>disposers.push(dispose),close);}catch(e){
+  const diagnostics=createFaultReporter(bootstrap.session);
+  try{await boot(options,bootstrap,dispose=>disposers.push(dispose),close,diagnostics);}catch(e){
+    diagnostics.failed('boot',bootstrap.stage,e?.cause&&bootstrap.stage==='boot.present'?e.cause:e,{bundle:bootstrap.bundle,renderHash:bootstrap.renderHash});
     close();
-    const r={...bootstrap,kind:'boot-error',appliedBundle:null,detail:e.message};
+    const r={...bootstrap,kind:'boot-error',appliedBundle:null,detail:errorMessage(e)};
     if(r.stage==='boot.graphics'){
       const stage=$('board')?.closest('.stage');if(stage)stage.hidden=true;
       $('input-state').hidden=true;

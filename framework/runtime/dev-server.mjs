@@ -3,6 +3,7 @@ import {open,readFile,stat} from 'node:fs/promises';
 import {constants,watch,watchFile,unwatchFile} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {readPublication,readSource,sourceHash as digest,sceneBundleHash} from './publication.mjs';
+import {openFaultHistory,validSession} from './fault-history.mjs';
 import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note.mjs';
 
 // Explicit URL allowlist. Values resolve against the game directory, never the request URL.
@@ -90,7 +91,9 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     for(const res of subscribers)send(res,renderEvent(renderOffer));
   }
   const phases=new Set(['boot','boot-error','paint','direct','migrated','synced','retained','installed-error']);
-  const subscribers=new Set(), reports=new Map();
+  const subscribers=new Set(), reports=new Map(),subscriberSessions=new WeakMap();
+  const onlineSessions=()=>new Set([...subscribers].map(res=>subscriberSessions.get(res)).filter(Boolean));
+  const faultHistory=await openFaultHistory(here);
   let latest,boot,seq=0,debounce;
 
   function shapeOf(source){
@@ -109,8 +112,9 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
        f.id?.name!=='migrate'||f.async||f.generator||f.params.length!==2||
        f.params.some((p,i)=>p.type!=='Identifier'||p.name!==['scene','target'][i]))
       throw Error('迁移模块必须只有 export function migrate(scene,target)');
-    // Slice using parser offsets, not a regexp that could match comments or string literals.
-    return source.slice(f.start,f.end);
+    // Older hosts embed the bare declaration. New hosts restore every original character up
+    // to its end, including comments, line terminators and the export keyword on the same line.
+    return {migrationSource:source.slice(f.start,f.end),migrationPrefix:source.slice(0,f.start)};
   }
   function schemaOf(source){
     let draw=false,schema;
@@ -148,7 +152,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
       stage='publish.game';const shape=shapeOf(source);
       stage='publish.renderer';const schema=schemaOf(paintSource);
       stage='publish.listeners';const bindings=validateListeners(JSON.parse(listenerText));
-      stage='publish.migration';const policy=migration?{migrationSource:migrationDeclaration(migrationText)}:{};
+      stage='publish.migration';const policy=migration?migrationDeclaration(migrationText):{};
       latest={...header,shape,schema,source,paintSource,bindings,...policy};
     }catch(e){latest={...header,stage,error:`${stage}: ${e.message}`};}
   }
@@ -256,8 +260,20 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
           res.setHeader('Server-Timing',`style-snapshot;desc="${hash}"`);
           res.writeHead(200,{'Content-Type':contentTypes.css});res.end(bytes);return;
         }
-        if(path==='/status'){json(res,{bundle:latest.bundle,boot:boot.bundle,error:latest.error,stage:latest.stage,capabilities,subscribers:subscribers.size,reports:[...reports.values()].flatMap(channels=>[...channels.values()]),input:inputOffer,render:renderOffer,style:styleOffer});return;}
+        if(path==='/status'){
+          const online=onlineSessions();
+          json(res,{bundle:latest.bundle,boot:boot.bundle,error:latest.error,stage:latest.stage,capabilities,subscribers:subscribers.size,
+            sessions:[...online],reports:[...reports.values()].flatMap(channels=>[...channels.values()]),faults:faultHistory.query(online),
+            input:inputOffer,render:renderOffer,style:styleOffer});return;
+        }
+        if(path==='/faults'){
+          const params=new URL(req.url,origin).searchParams,session=params.get('session'),limit=Number(params.get('limit')??30);
+          if(session!==null&&!validSession(session)||!Number.isSafeInteger(limit)||limit<1||limit>480){json(res,{error:'invalid fault query'},400);return;}
+          json(res,faultHistory.query(onlineSessions(),{session,limit,full:true}));return;
+        }
         if(path==='/host-events'){
+          const session=new URL(req.url,origin).searchParams.get('session');
+          if(validSession(session))subscriberSessions.set(res,session);
           res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Connection':'keep-alive'});
           subscribers.add(res);res.once('close',()=>subscribers.delete(res));
           const paired=renderFile?renderEvent(renderOffer)+publicationEvent(latest,renderOffer,{scene:true,render:true}):'';
@@ -274,6 +290,12 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
           res.writeHead(200,{'Content-Type':type});res.end(bytes);return;
         }
         if(path==='/favicon.ico'){res.writeHead(204);res.end();return;}
+      }
+      if(path==='/fault'&&req.method==='POST'&&req.headers.origin===origin){
+        let bytes=0;const chunks=[];
+        for await(const chunk of req){bytes+=chunk.length;if(bytes>32768){json(res,{error:'fault too large'},413);return;}chunks.push(chunk);}
+        await faultHistory.record(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        json(res,{ok:true});return;
       }
       if(path==='/receipt'&&req.method==='POST'&&req.headers.origin===origin){
         let bytes=0;const chunks=[];

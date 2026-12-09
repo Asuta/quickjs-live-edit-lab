@@ -79,7 +79,7 @@ export async function verifyStyleUpgrade(page, peer, original, save) {
   try {
     // Delay the real SSE connection until after the first sheet has loaded and changed on disk.
     let connect;
-    await startup.route('**/host-events', route => { connect = route; });
+    await startup.route(u=>u.pathname==='/host-events', route => { connect = route; });
     await startup.goto(url);
     await poll(() => Boolean(connect)).toBe(true);
     assert.equal(await startup.locator('link[rel="stylesheet"]').evaluate(link => link.sheet.href), cssURL(original));

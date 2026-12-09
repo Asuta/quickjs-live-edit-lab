@@ -8,6 +8,8 @@ import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {readPublication,sourceHash} from '../framework/runtime/publication.mjs';
 import {chromium,expect} from 'playwright/test';
+import {verifyFaultHistory,verifyFaultReporting,verifyOfflineBootReport} from './verify-fault-reporting.mjs';
+import {verifyInputFaults} from './verify-input-faults.mjs';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
 import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
 import {verifyStyleUpgrade} from './verify-style-upgrade.mjs';
@@ -67,12 +69,20 @@ async function verifyPublication(){
   assert.equal(await readPublication(base,files,()=>assert.fail('held source read'),()=>0),null);
 }
 try{
+  await verifyFaultHistory();
   await verifyPublication();
   if(!process.env.npm_execpath)throw Error('请使用 npm run verify:upgrade 执行验收');
   run([process.env.npm_execpath,'run','create:game','--',project,'--title','临时框架验收'],root);
   run([process.env.npm_execpath,'ci','--no-audit','--no-fund'],project);
   assert.equal(JSON.parse(await read('package.json')).scripts.start,'node server.mjs');
   const url=await start();browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
+  await verifyOfflineBootReport(browser,url);
+  const diagnosticPage=await open(url,true);
+  try{await verifyFaultReporting({page:diagnosticPage,url,source:await read('game.mjs'),change,inspect});}
+  finally{await diagnosticPage.close();}
+  const inputPage=await open(url,true);
+  try{await verifyInputFaults({page:inputPage,url,inputSource:await read('input.mjs'),gameSource:await read('game.mjs'),publish,change,inspect});}
+  finally{await inputPage.close();}
   await verifyFramePacing(browser,{dir:project,url},'2d');
   const p=await open(url,true);assert.equal((await fetch(url+'edit/sessions')).status,404); // opt-in tools are off
   const feed=p.locator('#release-feed'), entries=feed.locator('.release-note');
@@ -97,6 +107,10 @@ try{
   const before=await inspect(p),upgrade=replace(code,'dataVersion:1,migrationFields:[]',"dataVersion:2,migrationFields:['checkpoint'],checkpoint:state.checkpoint??0");
   const policy=`export function migrate(scene,target){if(scene.dataVersion!==1||target.dataVersion!==2)throw Error('unknown transition');return {checkpoint:scene.steps};}`;
   const originalPolicy=await read('migration.mjs');
+  const throwingPolicy=['// Authored migration with leading comments.','','export function migrate(scene,target){',"  throw Error('migration fixture');",'}'].join('\n');
+  const thrown=await change(p,{'game.mjs':upgrade,'migration.mjs':throwingPolicy},'retained','migration.plan');
+  assert.match(thrown.latestReports.game.detail,/migration fixture[\s\S]*at migrate \(migration\.mjs:4:\d+\)/);
+  assert.deepEqual(thrown.frame,before.frame);assert.equal(thrown.revision,before.revision);
   const invalid='export function migrate(scene,target){return {undeclared:1};}';
   const bad=await change(p,{'game.mjs':upgrade,'migration.mjs':invalid},'retained','migration.plan');assert.deepEqual(bad.frame,before.frame);assert.equal(bad.bundle,before.bundle);assert.equal(bad.revision,before.revision);
   const restored=await change(p,{'game.mjs':code,'migration.mjs':originalPolicy},'synced','sync');

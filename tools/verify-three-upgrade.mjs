@@ -75,6 +75,7 @@ async function open({url},mode,dimension){
     const refused=await page.evaluate(()=>({game:typeof window.gameLab,input:document.querySelector('#input-state').textContent,network:document.querySelector('#network').textContent}));
     assert.equal(refused.game,'undefined');assert.equal(refused.network,'未启动');assert.doesNotMatch(refused.input,/输入已就绪|applied|boot/i);
     assert.ok(!requests.some(p=>p==='/host-events'||/^\/input\/[\da-f]+\.mjs$/.test(p)),'failed boot must not subscribe to scene/input');
+    await page.waitForFunction(async session=>(await fetch('/faults?session='+session).then(r=>r.json())).recent.some(e=>e.stage==='boot.graphics'&&e.issue==='boot'&&e.renderHash&&e.message.includes('WebGPU')),receipt.session);
     await page.waitForFunction(async session=>(await fetch('/status').then(r=>r.json())).reports.some(r=>r.session===session&&r.kind==='boot-error'&&r.stage==='boot.graphics'&&r.mounts===0),receipt.session);
   }else{
     assert.notEqual(receipt.kind,'boot-error',JSON.stringify(receipt));

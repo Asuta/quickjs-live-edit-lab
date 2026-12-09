@@ -9,11 +9,35 @@ static struct { JSValue game, original_tick; } lanes[16];
 static int count;
 static char output[2048];
 
-static void capture_error(void) {
-    JSValue e = JS_GetException(cx); const char *s = JS_ToCString(cx,e);
-    snprintf(output,sizeof(output),"%s",s ? s : "QuickJS error");
-    JS_FreeCString(cx,s); JS_FreeValue(cx,e);
+static int capture_exception(JSContext *context, const char *prefix) {
+    JSValue error = JS_GetException(context);
+    JSValue stack = JS_UNDEFINED;
+    // QuickJS stores the trace as an own data property. Reading it directly also
+    // avoids running a user getter while the host is reporting an exception.
+    if (JS_IsObject(error)) {
+        JSProperty *property;
+        JSShapeProperty *shape = find_own_property(&property, JS_VALUE_GET_OBJ(error), JS_ATOM_stack);
+        if (shape && !(shape->flags & JS_PROP_TMASK) && JS_IsString(property->u.value))
+            stack = JS_DupValue(context, property->u.value);
+    }
+    const char *message = JS_ToCString(context, error);
+    const char *frames = JS_IsString(stack) ? JS_ToCString(context, stack) : NULL;
+    int message_limit = sizeof output - 1;
+    if (frames && *frames) {
+        size_t reserve = strlen(frames);
+        if (reserve > sizeof output / 2) reserve = sizeof output / 2;
+        message_limit -= reserve + 1 + (prefix ? strlen(prefix) + 2 : 0);
+    }
+    snprintf(output, sizeof output, "%s%s%.*s%s%s", prefix ? prefix : "", prefix ? ": " : "",
+             message_limit, message ? message : "QuickJS error", frames && *frames ? "\n" : "", frames ? frames : "");
+    JS_FreeCString(context, frames);
+    JS_FreeCString(context, message);
+    JS_FreeValue(context, stack);
+    JS_FreeValue(context, error);
+    if (JS_HasException(context)) JS_FreeValue(context, JS_GetException(context));
+    return -1;
 }
+static void capture_error(void) { capture_exception(cx, NULL); }
 static JSValue tree(JSValue module) { return ((JSModuleDef *)JS_VALUE_GET_PTR(module))->func_obj; }
 int open_game(const char *label) {
     if(count>=16)return -1; JSValue arg=JS_NewString(cx,label), game=JS_Call(cx,factory,JS_UNDEFINED,1,&arg); JS_FreeValue(cx,arg);

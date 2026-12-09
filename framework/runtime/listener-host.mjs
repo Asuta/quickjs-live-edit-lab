@@ -28,7 +28,7 @@ export function createListenerHost(board,dispatch){
         const fn=e=>{
           if(live.get(row.id)!==item||e.ctrlKey||e.metaKey||e.altKey)return;
           if(row.key&&(e.repeat||e.isComposing||e.key.toLowerCase()!==row.key))return;
-          if(e.cancelable)e.preventDefault();dispatch(row.action);
+          if(e.cancelable)e.preventDefault();dispatch(row.action,e);
         };
         const item={row,signature,off:()=>board.removeEventListener(row.event,fn,false)};
         created.push(item);board.addEventListener(row.event,fn,false);next.set(row.id,item);

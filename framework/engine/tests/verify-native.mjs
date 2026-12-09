@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {createPrivateBinding} from '../private-binding.mjs';
+import {planMigration,requireMigrationEngine} from '../../runtime/migration-host.mjs';
 const dist = new URL('../../dist/',import.meta.url);
 const manifest = JSON.parse(readFileSync(new URL('manifest.json',dist)));
 assert.equal(manifest.abi,1);
@@ -46,6 +47,70 @@ try {
   assert.deepEqual(p.draw(vm.frame(a),{w:20}),[[7,20]]); p.close();
   console.log('standard: 2 original lanes (A score=7, B score=3); starts=2, revision=2, callbacks/roots retained, shadow/painter OK; rejected second-lane patch preserved A');
 } finally {vm.close(); shadow.close();}
+
+// Assert against the bridge message itself so host JavaScript stack frames cannot pass these checks.
+{
+  const source = `export function startGame(id) {
+    function fail(){throw new Error('diagnostic');}
+    function tick(){fail();}
+    function input(key){if(key==='raw') throw 'plain value'; if(key==='long') throw Error('m'.repeat(4096)); fail();}
+    function view(){fail();}
+    return {tick,input,view};
+  }`;
+  const live = await createEngine(main, modules(source));
+  const message = pattern => e => e instanceof Error && pattern.test(e.message);
+  try {
+    const id = live.open('diagnostics');
+    for (const [name,call] of [['tick',()=>live.tick(id)],['input',()=>live.key(id,'x')],['view',()=>live.frame(id)]]) {
+      assert.throws(call, message(new RegExp(`^Error: diagnostic\\n +at fail \\(counter\\.mjs:2:\\d+\\)\\n +at ${name} \\(counter\\.mjs:\\d+:\\d+\\)`)));
+    }
+    assert.throws(()=>live.key(id,'raw'), message(/^plain value$/));
+    assert.throws(()=>live.key(id,'long'), message(/^Error: m+\n +at input \(counter\.mjs:4:\d+\)/));
+    assert.throws(()=>live.candidate('export function startGame() {\n const = ;\n}'), message(/SyntaxError:[\s\S]*counter\.mjs\?revision=1:2:\d+/));
+    assert.throws(()=>live.newPainter('export function draw(){\n const = ;\n}'), message(/^renderer compile: SyntaxError:[\s\S]*renderer\.mjs:2:\d+/));
+    const painter = live.newPainter('export function draw(){\n throw Error("draw failed");\n}');
+    try { assert.throws(()=>painter.draw({},{}), message(/^renderer draw: Error: draw failed\n +at draw \(renderer\.mjs:2:\d+\)/)); }
+    finally { painter.close(); }
+  } finally { live.close(); }
+  const upgraded = await createEngine(main, modules(counter(1)));
+  try {
+    const id = upgraded.open('upgraded'), rev = upgraded.revision();
+    upgraded.tick(id);
+    const target = upgraded.candidate(counter(2).replace('bump(2);', 'throw Error("upgraded");'));
+    upgraded.prepare(rev,target,rows({})); upgraded.commit(rev);
+    assert.throws(()=>upgraded.tick(id), message(/^Error: upgraded\n +at tick \(counter\.mjs\?revision=1:5:\d+\)/));
+    assert.equal(upgraded.frame(id).score,1); assert(upgraded.same(id));
+  } finally { upgraded.close(); }
+  const serial = await createEngine(main, modules(source.replace('function view(){fail();}', 'function view(){return {toJSON:fail};}')));
+  try { assert.throws(()=>serial.frame(serial.open('encoding')), message(/^Error: diagnostic\n +at fail \(counter\.mjs:2:\d+\)/)); }
+  finally { serial.close(); }
+  console.log('diagnostics: QuickJS callback, view serialization, candidate syntax and renderer frames preserve module, line and column');
+}
+
+// A prior publisher sent only the declaration. A prior bridge/engine offers only newPainter.
+{
+  const shadow=await createEngine(main, modules(counter(1)), {shadow:true});
+  const migrationSource='function migrate(scene,target){ throw Error("policy failure"); }';
+  const migrationPrefix='// 前缀\r\n\r\n  /* author */ export ';
+  const before={dataVersion:1,score:7},target={dataVersion:2,migrationFields:['score']};
+  const plan=(engine,offer)=>planMigration(engine,offer,{hash:'old'},before,target);
+  try {
+    requireMigrationEngine(shadow);
+    assert.throws(()=>requireMigrationEngine({migrationProtocol:0}),/迁移 ABI 1/);
+    assert.throws(()=>plan(shadow,{migrationSource,migrationPrefix}),
+      e=>/^migration plan: Error: policy failure\n +at migrate \(migration\.mjs:3:61\)\n +at draw \(migration-host\.mjs:\d+:\d+\)/.test(e.message));
+    assert.throws(()=>plan(shadow,{migrationSource}),
+      e=>e.message.includes('at migrate (migration-declaration.mjs:1:38)'));
+    const valid={migrationPrefix,migrationSource:'function migrate(scene,target){return {score:scene.score+2};}'};
+    assert.deepEqual(plan(shadow,valid).rows[0].statePatch,{score:9});
+    assert.deepEqual(plan({newPainter:shadow.newPainter},valid).rows[0].statePatch,{score:9});
+    assert.throws(()=>plan(shadow,{...valid,migrationSource:'function migrate(scene,target){return null;}'}),
+      e=>/at draw \(migration-host\.mjs:\d+:\d+\)/.test(e.message)&&!e.message.includes('at draw (migration.mjs:'));
+    assert.throws(()=>plan(shadow,{migrationPrefix,migrationSource:'function migrate(scene,target){\r\n const = ;}'}),
+      e=>/^migration compile: SyntaxError:[\s\S]*migration\.mjs:4:\d+/.test(e.message));
+  } finally { shadow.close(); }
+  console.log('migration: verified original policy at 3:61, separate adapter frames, legacy slice at 1:38 and prior painter fallback');
+}
 
 // Projection is a proof about the candidate view and each reachable helper,
 // not an equality check on the sample frame. Neither global reads nor inherited

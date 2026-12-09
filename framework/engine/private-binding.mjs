@@ -42,7 +42,12 @@ export async function createPrivateBinding(wasm, source) {
   return {
     open: label => checked(pass(label,ex.binding_open)),
     tick(i) { guard(); checked(ex.advance(i)); },
-    view(i) { guard(); return JSON.parse(text(ex.held_snapshot(i))); },
+    view(i) {
+      guard();
+      const p=(ex.held_snapshot_checked ?? ex.held_snapshot)(i);
+      if(!p) throw Error(text(ex.binding_error()));
+      return JSON.parse(text(p));
+    },
     key(i,key) { checked(pass(key,p=>ex.held_key(i,p))); },
     same(i) { guard(); return !!ex.identities(i); },
     starts() { guard(); return ex.mount_count(); },

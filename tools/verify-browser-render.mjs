@@ -337,6 +337,10 @@ async function reviewReleases(lane) {
   const fault = await inspect(page); assert.equal(fault.frame.phase, 'playing'); assert.ok(fault.frame.steps > threshold);
   assert.ok(fault.frame.score > fixedPair.state.frame.score, 'faulting gameplay tick must change observable HUD data');
   assert.match(await page.locator('#notice').textContent(), /later render tick failed/);
+  await wait(page,async ({session,round,steps})=>{
+    const {active}=await fetch('/faults?session='+session).then(r=>r.json());
+    return active.some(e=>e.stage==='render.draw'&&e.round===round&&e.steps===steps&&e.message.includes('later render tick failed')&&e.stack?.includes('/render/'+e.renderHash+'.mjs'));
+  },{session:fault.latestReports.game.session,round:fault.frame.round,steps:fault.frame.steps});
   const corrected = entityScene('pawn');
   const resumed = await change(lane, {render:corrected}, ['render']);
   assert.equal(resumed.latest.render.kind, 'paint'); assert.equal(resumed.state.fault, null);

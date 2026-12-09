@@ -2,6 +2,8 @@ node_modules/
 .scene-hold
 .release-note-*.json
 .release-note-*.json.*.tmp
+.runtime-faults.json
+.runtime-faults.json.*.tmp
 *.log
 .DS_Store
 Thumbs.db
