@@ -48,6 +48,8 @@ Three.js 项目使用本地安装的锁定版本。浏览器在开局前尝试 W
 
 新建 Three.js 项目将 `scene`、`camera` 和命名锚点保存在 `createScene` 骨架中，用 `export const renderParts = {track: createTrack, player: createPlayer, lamp: createLamp}` 声明独立部件。改灯光沿用同一 GPU 上下文和已有角色模型。改同名部件时，它的工厂接收历史 `state` 的副本，可验证、转换或拒绝数据。共享 helper 的更改会影响使用它的部件。修改根场景或它调用的辅助函数时，宿主在独立的 GPU 上下文中创建新场景，用当前玩法帧和同名部件的 `state` 副本试画。验证通过后切换画面，失败时沿用原局和旧画面。完整示例见[生成项目的部件说明](<templates/browser-game/README.md#threejs-项目的原生浏览器画法>)。
 
+Three.js 项目可以直接使用项目文件夹里的自包含 GLB 模型和 PNG、JPEG、WebP 图片。在 `render-assets.json` 将文件绑定到部件后，覆盖同一路径会触发当前局的 `render` 热更新。几何体和贴图可供多个实例共享，船漆等材质贴图可独立替换。绑定示例和模型节点约定见[项目资源说明](<templates/browser-game/README.md#使用项目里的模型图片和贴图>)。
+
 旧式只导出 `createScene({THREE, renderer, surface, resources, signal})` 的模块仍可整场景热换，实例内的历史随实例重建。原生模块直接产生的 DOM、全局或网络副作用不在回滚范围。
 
 开发服务器在 `/status` 同时返回各会话的发布回执和运行时故障摘要。`/faults` 提供触发阶段、当时的版本、键码（如适用）、原始堆栈及恢复记录。查询和本地历史保留规则见[模板说明](<templates/browser-game/README.md#查游戏运行时错误>)。

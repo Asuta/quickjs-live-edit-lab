@@ -1,14 +1,15 @@
 // Pass an installed starter directory to reuse its pinned Acorn. No browser or VM runs here.
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-import {mkdtemp, mkdir, realpath, rm, writeFile} from 'node:fs/promises';
-import {createRequire} from 'node:module';
+import fs, {mkdtemp, mkdir, realpath, rm, writeFile} from 'node:fs/promises';
+import {createRequire, syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {test} from 'node:test';
 import {startDevServer} from '../framework/runtime/dev-server.mjs';
+import {createProjectAssets} from '../framework/runtime/project-assets.mjs';
 import {sourceHash} from '../framework/runtime/publication.mjs';
 import {renderPartFingerprints} from '../framework/runtime/render-fingerprints.mjs';
 
@@ -184,6 +185,184 @@ test('HTTP offers, immutable bytes, rejection, A→B→A, reconnect and 1 MiB mo
   } finally {
     if (server) { const closed = once(server, 'close'); server.close(); server.closeAllConnections(); await closed; }
     assert.equal(await realpath(dir), dir); assert.equal(path.dirname(dir), parent); assert.ok(path.basename(dir).startsWith('qjs-parts-'));
+    await rm(dir, {recursive:true,force:true});
+  }
+});
+
+test('asset polls cache stable validation failures and the valid files preceding them', async t => {
+  const parent = await realpath(tmpdir()), dir = await mkdtemp(path.join(parent, 'qjs-asset-polls-'));
+  const first = path.join(dir, 'first.png'), second = path.join(dir, 'second.png');
+  const config = path.join(dir, 'render-assets.json');
+  const bindings = JSON.stringify({$root:{a:'first.png', b:'second.png'}});
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const large = Buffer.alloc(2 * 1024 * 1024);
+  png.copy(large);
+  const opens = [], originalOpen = fs.open;
+  let changeDuringRead = true;
+  const spy = t.mock.method(fs, 'open', async (filename, ...args) => {
+    if (filename === first || filename === second) opens.push(path.basename(filename));
+    if (filename === second && changeDuringRead) {
+      changeDuringRead = false;
+      await writeFile(first, Buffer.concat([large, png]));
+    }
+    return originalOpen(filename, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await Promise.all([writeFile(config, bindings), writeFile(first, large), writeFile(second, 'bad')]);
+    const reader = await createProjectAssets(dir);
+    await assert.rejects(reader.read(), e => e === reader.retry);
+    assert.deepEqual(opens.splice(0), ['first.png', 'second.png']);
+    async function rejection(content) {
+      let failure;
+      await assert.rejects(reader.read(), e => {
+        assert.match(e.message, /second\.png.*PNG/);
+        assert.equal(e.assetHash, sourceHash(content));
+        failure = e;
+        return true;
+      });
+      return failure;
+    }
+    const bad = await rejection('bad');
+    assert.deepEqual(opens.splice(0), ['first.png', 'second.png']); // Discard the entire unstable read.
+    assert.equal(await rejection('bad'), bad);
+    assert.deepEqual(opens.splice(0), []);
+    await writeFile(second, 'BAD'); // Same length and validation message, different stamp and hash.
+    await fs.utimes(second, 1000000000, 1000000000);
+    const changed = await rejection('BAD');
+    assert.notEqual(changed, bad);
+    assert.deepEqual(opens.splice(0), ['second.png']);
+    await writeFile(first, png);
+    assert.equal(await rejection('BAD'), changed);
+    assert.deepEqual(opens.splice(0), ['first.png']);
+    await writeFile(config, '{}');
+    await reader.read();
+    await writeFile(config, bindings);
+    assert.notEqual(await rejection('BAD'), changed);
+    assert.deepEqual(opens.splice(0), ['first.png', 'second.png']);
+    await writeFile(second, png);
+    const published = await reader.read();
+    assert.equal(published.assets.$root.a.hash, sourceHash(png));
+    assert.equal(published.assets.$root.b.hash, sourceHash(png));
+    assert.deepEqual(opens, ['second.png']);
+  } finally {
+    spy.mock.restore(); syncBuiltinESMExports();
+    assert.equal(await realpath(dir), dir); assert.equal(path.dirname(dir), parent); assert.ok(path.basename(dir).startsWith('qjs-asset-polls-'));
+    await rm(dir, {recursive:true,force:true});
+  }
+});
+
+test('HTTP asset bindings publish immutable owner versions, retain boot, and recover from file-only changes', async () => {
+  const parent = await realpath(tmpdir()), dir = await mkdtemp(path.join(parent, 'qjs-assets-'));
+  const file = name => path.join(dir, name);
+  assert.equal(await realpath(dir), dir);
+  const pngA = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aCWsAAAAASUVORK5CYII=', 'base64');
+  const pngB = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64');
+  function glb(doc) {
+    const json = Buffer.from(JSON.stringify({asset:{version:'2.0'}, ...doc}));
+    const size = Math.ceil(json.length / 4) * 4, bytes = Buffer.alloc(20 + size, 32);
+    bytes.write('glTF'); bytes.writeUInt32LE(2, 4); bytes.writeUInt32LE(bytes.length, 8);
+    bytes.writeUInt32LE(size, 12); bytes.write('JSON', 16); json.copy(bytes, 20); return bytes;
+  }
+  const modelA = glb({scenes:[{}]}), modelB = glb({scenes:[{name:'two'}]});
+  const image = 'assets/paint.png', model = 'assets/boats/hull.glb', config = 'render-assets.json';
+  const bindings = {wake:{hull:model, paint:image}, $root:{sky:image}};
+  const setBindings = obj => writeFile(file(config), JSON.stringify(obj));
+  const game = 'export function startGame(){function tick(){} function input(){} function view(){}}';
+  let server;
+  try {
+    await Promise.all(['runtime/dist', 'assets/boats'].map(name => mkdir(file(name), {recursive:true})));
+    const fixture = {'runtime/dist/engine.wasm':'', 'runtime/browser-assets.mjs':'export const ok=true;',
+      'game.mjs':game, 'renderer.mjs':'export const frameSchema="sample";export function draw(){}',
+      'listeners.json':'[]', 'input.mjs':'export function installInput(api){}', 'render-scene.mjs':source,
+      'style.css':'', [config]:JSON.stringify(bindings), [image]:pngA};
+    await Promise.all(Object.entries(fixture).map(([name, data]) => writeFile(file(name), data)));
+    server = await startDevServer({gameDir:pathToFileURL(dir + path.sep), parse, validateListeners:v=>v, renderModule:'render-scene.mjs', port:0});
+    if (!server.listening) await once(server, 'listening');
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const get = async route => (await fetch(base + route)).json();
+    async function until(check) {
+      const end = Date.now() + 10000;
+      let current;
+      do { current = await get('/render'); if (check(current)) return current; await delay(60); } while (Date.now() < end);
+      assert.fail(`timed out waiting for render offer: ${JSON.stringify(current)}`);
+    }
+    async function checkAsset(entry, bytes, type) {
+      assert.equal(entry.hash, sourceHash(bytes));
+      const response = await fetch(base + entry.url);
+      assert.equal(response.status, 200); assert.equal(response.headers.get('content-type'), type);
+      assert.match(response.headers.get('cache-control'), /immutable/);
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+    }
+    assert.match((await get('/render')).error, /hull\.glb/);
+    await writeFile(file(model), modelA);
+    const a = await until(o => o.assets?.wake.hull.hash === sourceHash(modelA));
+    assert.match(a.hash, /^[0-9a-f]{16}$/); assert.equal(a.sourceHash, sourceHash(source));
+    assert.equal(a.assets.wake.hull.path, model); assert.deepEqual(a.assets.$root.sky, a.assets.wake.paint);
+    const pure = analyze(source);
+    assert.notEqual(a.parts.root, pure.root); assert.notEqual(a.parts.entries.wake, pure.entries.wake);
+    assert.equal(a.parts.entries.foam, pure.entries.foam);
+    assert.deepEqual((await get('/scene')).render, a);
+    await checkAsset(a.assets.wake.hull, modelA, 'model/gltf-binary'); await checkAsset(a.assets.wake.paint, pngA, 'image/png');
+    assert.equal(await (await fetch(base + '/browser-assets.mjs')).text(), fixture['runtime/browser-assets.mjs']);
+    assert.equal((await fetch(base + '/' + image)).status, 404);
+    assert.equal((await fetch(base + '/render-assets/missing.png')).status, 404);
+
+    await writeFile(file(model), modelB);
+    const b = await until(o => o.assets?.wake.hull.hash === sourceHash(modelB));
+    assert.notEqual(b.hash, a.hash); assert.notEqual(b.parts.entries.wake, a.parts.entries.wake);
+    assert.equal(b.parts.root, a.parts.root); assert.equal(b.parts.entries.foam, a.parts.entries.foam);
+    for (const {hash} of [a,b]) assert.equal(await (await fetch(`${base}/render/${hash}.mjs`)).text(), source);
+    await checkAsset(a.assets.wake.hull, modelA, 'model/gltf-binary');
+    await writeFile(file(model), glb({buffers:[{uri:'elsewhere.bin', byteLength:1}]}));
+    const bad = await until(o => /外部 URI/.test(o.error));
+    const {bundle} = await get('/scene');
+    const acknowledged = await fetch(base + '/receipt', {method:'POST', headers:{Origin:base},
+      body:JSON.stringify({session:'asset-test', kind:'synced', bundle, appliedBundle:bundle})});
+    assert.equal(acknowledged.status, 200);
+    assert.deepEqual((await get('/scene')).render, b);
+    assert.equal((await fetch(`${base}/render/${bad.hash}.mjs`)).status, 404);
+    await rm(file(model)); await until(o => /hull\.glb.*ENOENT/.test(o.error));
+    await writeFile(file(model), modelA); assert.deepEqual(await until(o => o.hash === a.hash), a);
+
+    await writeFile(file('.scene-hold'), '', {flag:'wx'});
+    await Promise.all([writeFile(file(image), pngB), writeFile(file('game.mjs'), game + '\n')]);
+    await delay(1700); assert.deepEqual(await get('/render'), a);
+    const oldScene = await get('/scene');
+    await rm(file('.scene-hold'));
+    const held = await until(o => o.assets?.wake.paint.hash === sourceHash(pngB));
+    assert.notEqual(held.parts.root, a.parts.root); assert.notEqual(held.parts.entries.wake, a.parts.entries.wake);
+    assert.equal(held.parts.entries.foam, a.parts.entries.foam);
+    assert.notEqual((await get('/status')).bundle, oldScene.bundle);
+    assert.deepEqual((await get('/scene')).render, oldScene.render); // P2 pins the last acknowledged pair.
+    for (let i = 0; i < 16; i++) {
+      const alias = `swatch${i}`;
+      await setBindings({wake:{[alias]:image}});
+      await until(o => o.assets?.wake?.[alias]);
+    }
+    assert.deepEqual((await get('/scene')).render, a);
+    assert.equal(await (await fetch(`${base}/render/${a.hash}.mjs`)).text(), source);
+    await checkAsset(a.assets.$root.sky, pngA, 'image/png');
+
+    await setBindings({absent:{paint:image}}); await until(o => /未知资源 owner.*absent/.test(o.error));
+    for (const invalid of ['../assets/paint.png', '/absolute.png', 'assets\\paint.png', 'assets/data.svg']) {
+      await setBindings({wake:{x:invalid}}); await until(o => o.error?.includes(invalid));
+    }
+    const {symlink, truncate} = await import('node:fs/promises');
+    await symlink(file('assets'), file('linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    await setBindings({wake:{x:'linked/paint.png'}}); await until(o => /符号链接/.test(o.error));
+    await writeFile(file('assets/large.png'), ''); await truncate(file('assets/large.png'), 32 * 1024 * 1024 + 1);
+    await setBindings({wake:{x:'assets/large.png'}}); await until(o => /超限/.test(o.error));
+    await setBindings({wake:{}}); assert.deepEqual(await until(o => o.hash === sourceHash(source)), {hash:sourceHash(source), parts:pure});
+
+    const legacy = 'export function createScene(){}';
+    await writeFile(file('render-scene.mjs'), legacy); await setBindings({$root:{sky:image}});
+    const rootOnly = await until(o => o.sourceHash === sourceHash(legacy));
+    assert.equal(rootOnly.parts, undefined); await checkAsset(rootOnly.assets.$root.sky, pngB, 'image/png');
+    await rm(file(config)); assert.deepEqual(await until(o => o.hash === sourceHash(legacy)), {hash:sourceHash(legacy)});
+  } finally {
+    if (server) { const closed = once(server, 'close'); server.close(); server.closeAllConnections(); await closed; }
+    assert.equal(await realpath(dir), dir); assert.equal(path.dirname(dir), parent); assert.ok(path.basename(dir).startsWith('qjs-assets-'));
     await rm(dir, {recursive:true,force:true});
   }
 });

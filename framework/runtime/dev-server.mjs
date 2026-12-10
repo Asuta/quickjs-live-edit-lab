@@ -4,6 +4,7 @@ import {constants,watch,watchFile,unwatchFile} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {readPublication,readSource,LISTENER_BYTES,sourceHash as digest,sceneBundleHash} from './publication.mjs';
 import {renderPartFingerprints} from './render-fingerprints.mjs';
+import {createProjectAssets,bindProjectAssets} from './project-assets.mjs';
 import {openFaultHistory,validSession} from './fault-history.mjs';
 import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note.mjs';
 
@@ -40,9 +41,15 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   const channels=['scene','input'];
   const notes=channels.map(channel=>releaseNoteFile(here,channel));
   const [takeSceneNote,takeInputNote]=await Promise.all(channels.map(channel=>createNoteConsumer(here,channel)));
-  const optional=new Set(notes),filesToScan=[...sources,...notes];
-  const readForPublication=file=>optional.has(file)?readReleaseNote(file):readSource(file,file===inputFile||file===migrationFile||file===renderFile,
-    file===keys?LISTENER_BYTES:undefined);
+  const projectAssets=renderFile?await createProjectAssets(here):null;
+  const assetConfig=renderFile?new URL('render-assets.json',here):null;
+  const filesToScan=[...sources,...notes,...(renderFile?[assetConfig]:[])];
+  const optional=new Set([...notes,assetConfig]);
+  function readForPublication(file){
+    if(file===assetConfig)return projectAssets.read();
+    if(optional.has(file))return readReleaseNote(file);
+    return readSource(file,file===inputFile||file===migrationFile||file===renderFile,file===keys?LISTENER_BYTES:undefined);
+  }
   let inputOffer,renderOffer,writeGeneration=0;
   function valueOf(result){if(result.status==='rejected')throw result.reason;return result.value;}
   // Called only after the entire batch is stable. Validation/installation has no await gap.
@@ -70,31 +77,49 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   // Its immutable URL lives under /render/, not next to the authored file. Static imports and
   // re-exports must name JS routes from the server allowlist (e.g. /three/three.webgpu.js).
   // Linking, dynamic imports and startup failures are still the browser host's responsibility.
-  function refreshRender(result){
-    let hash,error,parts;
+  let parsedRender;
+  function refreshRender(result,assetsResult){
+    let offer,hash;
     try{
       const source=valueOf(result);hash=digest(source);
-      let snapshot=renderSnapshots.get(hash);
-      if(!snapshot){
-        // A rejected save is polled just like a good one. Don't repeatedly parse unchanged bytes.
-        if(renderOffer?.hash===hash&&renderOffer.error)return;
-        const parsed=ast(source);
-        for(const n of parsed.body){
-          if(!n.source)continue;
-          const url=n.source.value;
-          if(!url.startsWith('/')||url.startsWith('//')||!files.get(url)?.[1].startsWith('text/javascript;'))
-            throw Error(`浏览器画法只支持已映射的站内绝对 JS 模块路径：${url}`);
-        }
-        snapshot={source,parts:renderPartFingerprints(source,parsed)};
-      }else if(snapshot.source!==source){throw Error('浏览器画法版本哈希冲突');}
-      parts=snapshot.parts;
-      if(renderOffer?.hash!==hash||renderOffer.error){
-        renderSnapshots.delete(hash);renderSnapshots.set(hash,snapshot);
+      if(parsedRender?.source!==source){
+        parsedRender={source};
+        try{
+          const parsed=ast(source);
+          for(const n of parsed.body){
+            if(!n.source)continue;
+            const url=n.source.value;
+            if(!url.startsWith('/')||url.startsWith('//')||!files.get(url)?.[1].startsWith('text/javascript;'))
+              throw Error(`浏览器画法只支持已映射的站内绝对 JS 模块路径：${url}`);
+          }
+          parsedRender.parts=renderPartFingerprints(source,parsed);
+        }catch(e){parsedRender.error=e;}
       }
-    }catch(e){error=e.message;hash??=digest(`render-error:${error}`);}
-    if(renderOffer?.hash===hash&&renderOffer.error===error)return;
-    renderOffer=error?{hash,error}:parts?{hash,parts}:{hash};
+      if(parsedRender.error)throw parsedRender.error;
+      let publication;
+      try{
+        publication=valueOf(assetsResult);
+        offer=bindProjectAssets(hash,parsedRender.parts,publication);
+      }catch(e){hash=digest(JSON.stringify(['render-assets-error',hash,e.assetHash,e.message]));throw e;}
+      const snapshot=renderSnapshots.get(offer.hash);
+      if(snapshot&&(snapshot.source!==source||JSON.stringify(snapshot.offer)!==JSON.stringify(offer)))throw Error('浏览器画法版本哈希冲突');
+      for(const [url,file] of publication?.files??[]){
+        const previous=findAsset(url);
+        if(previous&&previous.bytes!==file.bytes&&!previous.bytes.equals(file.bytes))throw Error('资源内容哈希冲突');
+      }
+      if(renderOffer?.hash===offer.hash&&!renderOffer.error)return;
+      renderSnapshots.delete(offer.hash);
+      renderSnapshots.set(offer.hash,{source,offer,files:publication?.files});
+    }catch(e){offer={hash:hash??digest(`render-error:${e.message}`),error:e.message};}
+    if(renderOffer?.hash===offer.hash&&renderOffer.error===offer.error)return;
+    renderOffer=offer;
     for(const res of subscribers)send(res,renderEvent(renderOffer));
+  }
+  function findAsset(url){
+    for(const snapshot of renderSnapshots.values()){
+      const file=snapshot.files?.get(url);
+      if(file)return file;
+    }
   }
   const phases=new Set(['boot','boot-error','paint','direct','migrated','synced','retained','installed-error']);
   const subscribers=new Set(), reports=new Map(),subscriberSessions=new WeakMap();
@@ -172,7 +197,12 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
     try{
       let batch;
       try{
-        batch=await readPublication(here,filesToScan,readForPublication,()=>writeGeneration,optional);
+        for(let attempt=0;attempt<3;attempt++){
+          batch=await readPublication(here,filesToScan,readForPublication,()=>writeGeneration,optional);
+          // A changed handle invalidates the whole batch. Under sustained writes the next poll retries.
+          if(!renderFile||batch?.at(-1)?.reason!==projectAssets.retry)break;
+          batch=null;
+        }
       }catch(e){
         // A metadata failure is not a stable snapshot. Keep the last pair and retry on watch/poll.
         if(!latest)throw e;
@@ -183,7 +213,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
       // Notes follow all sources, including the optional renderer. Rejected note reads have no value.
       const [sceneResult,inputResult]=batch.slice(sources.length);
       refreshInput(batch[0],inputResult.value);
-      if(renderFile)refreshRender(batch[sources.length-1]);
+      if(renderFile)refreshRender(batch[sources.length-1],batch.at(-1));
       refreshScene(batch,sceneResult.value);
       const changed={scene:latest!==oldScene,render:renderOffer!==oldRender};
       if(!changed.scene&&!changed.render)return;
@@ -202,7 +232,9 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   }
 
   const policyAsset=migration?{'/migration-host.mjs':'runtime/migration-host.mjs'}:{};
-  const renderAsset=renderFile?{'/browser-render-host.mjs':'runtime/browser-render-host.mjs','/render-parts.mjs':'runtime/render-parts.mjs'}:{};
+  const renderAsset=renderFile?{'/browser-render-host.mjs':'runtime/browser-render-host.mjs',
+    '/render-parts.mjs':'runtime/render-parts.mjs','/browser-assets.mjs':'runtime/browser-assets.mjs',
+    '/render-bindings.mjs':'runtime/render-bindings.mjs'}:{};
   const files=new Map(Object.entries({...browserGameAssets,...policyAsset,...renderAsset,...staticFiles}).map(([route,name])=>{
     const file=new URL(name,here),type=contentTypes[file.pathname.split('.').pop()]??'application/octet-stream';
     return [route,[file,type]];
@@ -255,6 +287,12 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
           res.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8'});res.end(inputSnapshots.get(version));return;
         }
         if(renderFile&&path==='/render'){json(res,renderOffer);return;}
+        if(renderFile&&path.startsWith('/render-assets/')){
+          const asset=findAsset(path);
+          if(!asset){json(res,{error:'not found'},404);return;}
+          res.writeHead(200,{'Content-Type':asset.type,'Cache-Control':'private, max-age=31536000, immutable'});
+          res.end(asset.bytes);return;
+        }
         if(renderFile&&path.startsWith('/render/')){
           const version=/^\/render\/([0-9a-f]{16})\.mjs$/.exec(path)?.[1];
           if(!renderSnapshots.has(version)){json(res,{error:'not found'},404);return;}
@@ -318,7 +356,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
         // Independent POSTs may arrive out of order, even across the two halves of one pair.
         const previous=channels.get(channel);
         if(Number.isSafeInteger(previous?.receiptSequence)&&Number.isSafeInteger(report.receiptSequence)&&report.receiptSequence<=previous.receiptSequence){json(res,{ok:true});return;}
-        if(channel==='game'&&!migration&&!latest.error&&report.bundle===latest.bundle&&report.appliedBundle===latest.bundle&&report.kind!=='retained'&&report.kind!=='installed-error')selectBoot();
+        if(channel==='game'&&!migration&&!latest.error&&!renderOffer?.error&&report.bundle===latest.bundle&&report.appliedBundle===latest.bundle&&report.kind!=='retained'&&report.kind!=='installed-error')selectBoot();
         channels.set(channel,{...report,at:Date.now()});
         reports.delete(report.session);reports.set(report.session,channels);
         if(reports.size>30)reports.delete(reports.keys().next().value);

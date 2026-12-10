@@ -6,8 +6,11 @@ await startDevServer({
   gameDir:new URL('./',import.meta.url),parse,validateListeners,migration:true,
   renderModule:'render-scene.mjs',
   port:Number(process.env.PORT??4391),
-  // The pinned WebGPU build imports only ./three.core.js. Never serve a package directory.
+  // Serve the pinned Three build and the three addon modules used for GLB loading.
   staticFiles:{
+    '/three/addons/loaders/GLTFLoader.js':'node_modules/three/examples/jsm/loaders/GLTFLoader.js',
+    '/three/addons/utils/BufferGeometryUtils.js':'node_modules/three/examples/jsm/utils/BufferGeometryUtils.js',
+    '/three/addons/utils/SkeletonUtils.js':'node_modules/three/examples/jsm/utils/SkeletonUtils.js',
     '/three/three.webgpu.js':'node_modules/three/build/three.webgpu.js',
     '/three/three.core.js':'node_modules/three/build/three.core.js',
   },

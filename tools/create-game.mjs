@@ -64,9 +64,14 @@ async function main(args){
   const mode=s=>s.replaceAll('__GAME_DIMENSION__',dimension).replaceAll('__GAME_RENDERER__',renderer);
   const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
   await mkdir(dirname(target),{recursive:true});await mkdir(target); // Never merge with another project.
+  if(three){
+    await mkdir(join(target,'assets'));
+    await writeFile(join(target,'render-assets.json'),'{}\n',{flag:'wx'});
+  }
+  const page = three ? html.replace('</head>','<script type="importmap">{"imports":{"three":"/three/three.webgpu.js","three/addons/":"/three/addons/"}}</script></head>') : html;
   const runtime=join(target,'runtime');
   await cp(join(fw,'runtime'),runtime,{recursive:true,force:false,errorOnExist:true,
-    filter:src=>three||!['browser-render-host.mjs','render-parts.mjs'].includes(basename(src))});
+    filter:src=>three||!['browser-render-host.mjs','render-parts.mjs','render-bindings.mjs','browser-assets.mjs'].includes(basename(src))});
   await mkdir(join(runtime,'engine'));
   const write=(f,text)=>writeFile(join(target,f),text,{flag:'wx'});
   await Promise.all([
@@ -74,7 +79,7 @@ async function main(args){
     ...bridges.map(f=>copyFile(join(fw,'engine',f),join(runtime,'engine',f),constants.COPYFILE_EXCL)),
     cp(dist,join(runtime,'dist'),{recursive:true,force:false,errorOnExist:true}),
     cp(join(fw,'adapters'),join(runtime,'adapters'),{recursive:true,force:false,errorOnExist:true}),
-    write('index.html',html.replaceAll('__GAME_TITLE__',()=>escape(title))),write('main.mjs',mode(entry)),
+    write('index.html',page.replaceAll('__GAME_TITLE__',()=>escape(title))),write('main.mjs',mode(entry)),
     write('README.md',mode(readme).replaceAll('__GAME_TITLE__',()=>title)),write('AGENTS.md',mode(agents)),
     write('package.json',JSON.stringify(metadata,null,2)+'\n'),write('package-lock.json',JSON.stringify(pinned,null,2)+'\n')]);
   console.log(`已创建「${title}」：${target}（${dimension} / ${renderer}）\n进入该目录执行 npm ci，再执行 npm start。打开终端打印的 GAME_URL。`);

@@ -11,6 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
 import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
+import {installRenderAssetsFixture, verifyRenderAssets} from './verify-render-assets.mjs';
 import {verifyRenderParts} from './verify-render-parts.mjs';
 import {verifyRenderRecovery} from './verify-render-recovery.mjs';
 
@@ -28,7 +29,7 @@ function npm(cwd,...args){
   if(result.error)throw result.error;
   assert.equal(result.status,0,`npm ${args.join(' ')}`);
 }
-async function generate(name,options,hasThree){
+async function generate(name,options,hasThree,installFixture){
   const dir=path.join(temp,name);
   npm(root,'run','create:game','--',dir,...options);
   npm(dir,'ci','--no-fund','--no-audit');
@@ -40,6 +41,7 @@ async function generate(name,options,hasThree){
   assert.equal(existsSync(path.join(dir,'runtime','three-surface.mjs')),false,'do not distribute the old command renderer');
   if(hasThree)assert.equal(pkg.dependencies.three,lock.packages['node_modules/three'].version,'pin the standalone Three dependency');
   assert.equal(pkg.scripts.start,'node server.mjs');
+  if(installFixture)await installFixture(dir);
   const server=spawn(process.execPath,['server.mjs'],{cwd:dir,env:{...env,PORT:'0'},stdio:['ignore','pipe','pipe']});
   servers.push(server);
   const url=await new Promise((resolve,reject)=>{
@@ -273,6 +275,11 @@ try{
   const executablePath=browserExecutable();
   browser=await chromium.launch({headless:true,executablePath,args:['--enable-unsafe-webgpu','--enable-unsafe-swiftshader']});
   console.log(`Chromium ${browser.version()} (${executablePath})`);
+  const assets=await generate('assets',['--dimension','3d'],true,installRenderAssetsFixture);
+  const loader=spawnSync(process.execPath,['tools/verify-browser-assets.mjs',path.join(assets.dir,'node_modules','three')],{cwd:root,env:{...env,CHROMIUM_PATH:executablePath},stdio:'inherit'});
+  if(loader.error)throw loader.error;
+  assert.equal(loader.status,0,'browser asset loading and resource ownership gate');
+  await verifyRenderAssets({project:assets,open,inspect});
   const defaultGame=await generate('default',[],false);
   const spatial=await generate('spatial',['--dimension','3d'],true);
   const fingerprints=spawnSync(process.execPath,['tools/verify-render-fingerprints.mjs',spatial.dir],{cwd:root,env,stdio:'inherit'});

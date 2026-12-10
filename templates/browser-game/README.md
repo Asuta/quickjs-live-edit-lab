@@ -127,6 +127,46 @@ export const renderParts = {track: createTrack, player: createPlayer, lamp: crea
 
 一起修改 `view()` 和读取该帧的浏览器画法时，用 `.scene-hold` 把两个文件作为一批保存。发布玩法时，开局和试走使用独立场景与初始历史。资源就绪后，宿主短暂暂停，复制此刻各部件的 `state`，用独立的完整场景绘制当前局投影。GPU 校验通过后，直接呈现这张图并接管后续帧。需要跨玩法发布或设备恢复延续的数据应放入部件 `state`，骨架和工厂闭包会重新创建。只改画法的正常局部更新仍沿用骨架和无关部件。若保留的对象有自定义 `onBeforeRender` 等绘制钩子，局部预检会在调用钩子前拒绝发布。核对 `byChannel.game` 和 `byChannel.render` 可确认两个版本是否一起生效。
 
+## 使用项目里的模型、图片和贴图
+
+Three.js 项目自带 `assets/` 目录和空的 `render-assets.json`。将文件放入项目，再将资源别名登记到使用它的 `renderParts` 部件。根场景使用 `$root`。例如，让角色部件加载船体和船漆：
+
+```json
+{
+  "player": {
+    "hull": "assets/models/boat.glb",
+    "paint": "assets/textures/boat-paint.png"
+  }
+}
+```
+
+下面的工厂可以替换起步模板的 `createPlayer`。示例模型约定有名为 `Hull` 的单材质网格与名为 `Rotor` 的关节；模型制作时需保留这两个名称。工厂也可以使用从建模软件导出的文件或开发时由脚本生成的文件。
+
+```js
+function createPlayer({group, assets, state}) {
+  const boat = assets.model('hull');
+  const hull = boat.getObjectByName('Hull');
+  const rotor = boat.getObjectByName('Rotor');
+  if (!hull?.material?.isMaterial) throw Error('船体模型缺少单材质网格 Hull');
+  if (!rotor) throw Error('船体模型缺少节点 Rotor');
+  assets.bindTexture('paint', hull.material);
+  group.add(boat);
+  state.angle ??= 0;
+  state.step ??= 0;
+  return {parent: 'actor', update(frame) {
+    state.angle += Math.max(0, frame.steps - state.step) * .02;
+    state.step = frame.steps;
+    rotor.rotation.y = state.angle;
+  }};
+}
+```
+
+- 首次绑定时将清单、模型、画法一起保存，可用 `.scene-hold` 合并多个写入。以后覆盖同路径的文件即可。把新模型和旧模型的动画节点对齐，姿态历史保存在部件 `state` 中。
+- `assets.model(alias)` 每次返回一份可独立移动、播放动画、修改材质的对象，实例共享几何体与内嵌贴图。`assets.image(alias)` 返回可传给 `drawImage()` 的图片。`assets.texture(alias)` 返回 sRGB 颜色贴图，遵循 glTF 的 UV 方向（`flipY=false`）。缓存管理共享资源的释放；对共享像素和几何体作独立修改前先克隆。
+- `assets.bindTexture(alias, material, slot = 'map')` 将贴图写入指定材质槽，返回值为 `undefined`。多个材质共用一张贴图时，对每个材质槽分别调用一次。覆盖图片后，宿主会在原材质上一起试换这些槽。需要自己保存或传递纹理对象时，使用 `assets.texture(alias)`。通过 `texture` 或 `image` 读取该别名的工厂会在图片更新后重新运行。
+- 使用自包含的 GLB 2.0，以及 PNG、JPEG、WebP。GLB 导出时把图片和缓冲嵌入文件，选择无需额外解码器的格式。每个绑定文件最多 32 MiB，同一版本所有绑定文件合计最多 64 MiB。
+- 通过 `byChannel.render` 查看结果。文件损坏、加载失败或工厂找不到必需节点时，页面保留已安装画面，回执的 `detail` 显示原因。修正文件后会重新尝试。
+
 ## 数据版本和失败保留
 
 - 普通调参不要提高 `dataVersion`。需要转换旧数据时，在目标 `view()` 中提高版本、列出白名单 `migrationFields`，并实现同步 `migrate(scene,target)`。

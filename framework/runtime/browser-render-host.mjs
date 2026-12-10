@@ -147,6 +147,18 @@ function frontBuffer(board) {
   }};
 }
 
+let trackAssetMaterials;
+async function loadAssets(offer, scope) {
+  if (!offer.assets) return id => {
+    const missing = alias => { throw Error(`资源使用者 ${id} 未绑定别名 ${alias}`); };
+    return Object.freeze({model:missing, image:missing, texture:missing, bindTexture:missing});
+  };
+  const library = await import('/browser-assets.mjs');
+  trackAssetMaterials = library.trackAssetMaterials;
+  scope.signal.throwIfAborted();
+  return library.prepareAssets(offer.assets, scope);
+}
+
 let nextContext = 0;
 async function prepare(board, dimension, offer, scope, allocate, requiredBackend, previous, sharedGPU) {
   const {signal,resources} = scope;
@@ -155,6 +167,11 @@ async function prepare(board, dimension, offer, scope, allocate, requiredBackend
   if (module.renderParts && !manifest && !module.createRenderRoot) throw Error('渲染服务未提供部件清单');
   const createScene = manifest ? module.createRenderRoot ?? module.createScene : module.createScene;
   signal.throwIfAborted(); if (typeof createScene !== 'function') throw Error('浏览器画法缺少 createScene');
+  // Load and decode outside the gameplay hold. The mounted root and parts take their own leases.
+  const assetStage = owner();
+  resources.defer(() => assetStage.controller.abort());
+  let bindAssets = await loadAssets(offer, assetStage);
+  signal.throwIfAborted();
   const gpu = sharedGPU?.retain() ?? await allocate(signal,requiredBackend);
   resources.defer(gpu.dispose); // late GPU init after cancellation is also disposed
   const {renderer,backend} = gpu;
@@ -164,18 +181,19 @@ async function prepare(board, dimension, offer, scope, allocate, requiredBackend
   const surface = Object.freeze({width:board.width,height:board.height,dimension,backend,protocol:1,contextId:gpu.contextId});
   let instance, parts, createParts;
   await gpu.probe(async () => {
-    instance = await createScene(Object.freeze({THREE,renderer,surface,resources,signal}));
+    instance = await createScene(Object.freeze({THREE,renderer,surface,resources,signal,assets:bindAssets?.('$root',resources)}));
     if (typeof instance?.dispose === 'function') resources.defer(() => instance.dispose());
     if (manifest) {
       const {createPartScene} = await import('/render-parts.mjs');
       createParts = history => {
         signal.throwIfAborted();
-        parts = createPartScene({THREE,surface,root:instance,owner,manifest,factories:module.renderParts,previous:history});
+        parts = createPartScene({THREE,surface,root:instance,owner,manifest,factories:module.renderParts,previous:history,assetBindings:offer.assets,bindAssets});
         resources.defer(parts.close);
+        assetStage.controller.abort(); bindAssets = undefined;
       };
       // A paired projection captures running history only after resource preparation and hold.
       if (typeof previous !== 'function') createParts(previous);
-    }
+    } else { assetStage.controller.abort(); bindAssets = undefined; }
   });
   signal.throwIfAborted();
   if (!instance?.scene?.isScene || !instance.camera?.isCamera || typeof instance.update !== 'function' ||
@@ -195,12 +213,13 @@ async function prepare(board, dimension, offer, scope, allocate, requiredBackend
   }
   function draw(validateSubmission) {
     staged = false;
+    if (firstFrame || validateSubmission) trackAssetMaterials?.(instance.scene);
     gpu.check(); renderer.setRenderTarget(null); renderer.render(instance.scene, instance.camera); gpu.check();
     if (firstFrame || validateSubmission) gpu.checkSubmission();
     if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
     snapshot.drawImage(renderer.domElement, 0, 0); staged = true; firstFrame = false;
   }
-  return {hash,surface,gpu,get parts(){return parts;},stage,draw,isDeviceLost:gpu.isDeviceLost,probe:gpu.probe,abort(){staged = false;},present(front) {
+  return {hash,offer,surface,gpu,get parts(){return parts;},stage,draw,isDeviceLost:gpu.isDeviceLost,probe:gpu.probe,abort(){staged = false;},present(front) {
     gpu.check(); if (!staged) throw Error('没有通过预检的 Three 绘制帧');
     if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
     front.paint(image); staged = false; // never rerun user code to present a validated frame
@@ -243,7 +262,7 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
       const live = current();
       // The editor requests its current hash and backend only; its probe always stays private.
       const manifest = offer.parts ?? (hash === live.hash ? live.parts?.manifest : undefined);
-      const nextOffer = {...offer, parts:manifest};
+      const nextOffer = hash === live.hash ? {...live.offer,...offer,parts:manifest} : {...offer,parts:manifest};
       const history = live.parts?.history();
       const replaceLostDevice = live.isDeviceLost();
       // Editor previews stay independent. For a live parts scene, decide whether the
@@ -254,7 +273,8 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
       if (sameRoot && mode === 'render' && !replaceLostDevice) {
         const module = await cancellable(import(`/render/${hash}.mjs`), scope.signal);
         const {partTrial} = await cancellable(import('/render-parts.mjs'), scope.signal);
-        trial = partTrial(live,hash,manifest,module.renderParts,scope.signal);
+        const bindAssets = await cancellable(loadAssets(nextOffer,scope),scope.signal);
+        trial = partTrial(live,nextOffer,manifest,module.renderParts,scope.signal,bindAssets);
         scope.resources.defer(trial.close);
       } else {
         // An updated gameplay projection can change every object's output. Stage an isolated
