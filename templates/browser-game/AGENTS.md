@@ -12,4 +12,5 @@
 - 用户报告“卡了”或核对发布回执时，读取本机游戏服务的 `/status`，按 `session` 和实际应用的版本核对 `reports`、`faults.active` 和 `faults.recent`。需要原始异常栈时查询 `/faults?session=<会话>`，检查 `stage`、`message`、`stack` 和 `recovered`。只有接入诊断的页面才出现在 `sessions` 中。
 - Agent 发布场景包或设备输入改动时，在改源码**之前**先在项目根创建 `.scene-hold`；改好后从项目根运行 `node runtime/release-note.mjs scene "调整方块移速"`（场景包：玩法、QuickJS 画法接口、监听、迁移）或 `node runtime/release-note.mjs input "新增手柄输入"`（设备适配器），把示例替换为本次实际改动。两通道都改则分开写两条，命令成功后再移除 `.scene-hold`。无需改宿主或数据版本；手动保存不写说明也能热更，后补说明不会触发发布；说明不是成功回执。
 - 只改原生 `render-scene.mjs` 时直接保存，页面显示默认变更提示，核对 `channel: render` 回执即可，不写 `scene` 摘要。同时改玩法帧和原生画法时，用 `.scene-hold` 一起发布；`scene` 说明仍只绑定场景包。
+- 跨项目资源库是开发工具，不是游戏依赖。只有玩家明确要求留下内容才入库；喜欢某个效果不构成授权，也不主动提醒入库。玩家要求复用时，Agent 可在有资源库工具的框架目录运行 `npm run resources -- search "体验描述"`，查看、选取或参考重写；不要把框架路径写进此游戏的运行时代码。
 - 如需提交，提交信息使用中文。

@@ -4,6 +4,8 @@
   "version": "0.1.0",
   "engines": { "node": ">=22" },
   "scripts": {
+    "resources": "node tools/game-resources.mjs",
+    "verify:resources": "node tools/verify-game-resources.mjs",
     "create:game": "node tools/create-game.mjs",
     "build:engine": "node build.mjs",
     "verify:native": "node framework/engine/tests/verify-native.mjs && node framework/engine/tests/verify-private-fixes.mjs && node framework/engine/tests/verify-frame-capacity.mjs && node tools/verify-capture-capacity.mjs",
