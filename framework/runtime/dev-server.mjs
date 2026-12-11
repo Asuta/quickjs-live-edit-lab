@@ -13,6 +13,7 @@ const browserGameAssets={
   '/':'index.html','/style.css':'style.css','/main.mjs':'main.mjs','/player.mjs':'runtime/player.mjs',
   '/input-host.mjs':'runtime/input-host.mjs','/canvas.mjs':'runtime/canvas.mjs','/hud.mjs':'runtime/hud.mjs',
   '/listener-host.mjs':'runtime/listener-host.mjs','/style-host.mjs':'runtime/style-host.mjs','/engine.js':'runtime/engine/client.js',
+  '/performance-panel.mjs':'runtime/performance-panel.mjs','/performance-sampler.mjs':'runtime/performance-sampler.mjs',
   '/engine.wasm':'runtime/dist/engine.wasm',
 };
 const contentTypes={html:'text/html; charset=utf-8',css:'text/css; charset=utf-8',

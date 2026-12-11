@@ -111,9 +111,10 @@ async function openGPU(board, signal, requiredBackend) {
       await cancellable(probe(() => renderer.render(new THREE.Scene(), new THREE.PerspectiveCamera())), signal);
       signal.throwIfAborted(); check();
       let references = 1;
-      const gpu = {renderer, backend, isDeviceLost, check, checkSubmission, probe, contextId:++nextContext,
+      const startTimer = timerSource(renderer);
+      const gpu = {renderer, backend, isDeviceLost, check, checkSubmission, probe, startTimer, contextId:++nextContext,
         retain() { references++; return gpu; },
-        dispose() { if (--references === 0) dispose(); },
+        dispose() { if (--references === 0) { if (startTimer?.dispose) cleanup(startTimer.dispose); dispose(); } },
       };
       return gpu;
     } catch (e) { failure = e; gl ??= renderer?.backend?.gl; dispose(); signal.throwIfAborted(); }
@@ -146,6 +147,291 @@ function frontBuffer(board) {
     if (front !== board) front.remove(); if (wrapper?.parentNode && board.parentNode === wrapper) wrapper.replaceWith(board);
   }};
 }
+
+// Only the synchronous capture scope owns these overrides. A project can retain a
+// method or install its own during a callback; leave its replacement in place.
+function intercept(restore, target, key, wrap) {
+  const own = Object.getOwnPropertyDescriptor(target, key), value = wrap(target[key]);
+  Object.defineProperty(target, key, {configurable:true, writable:true, value});
+  restore.push(() => {
+    if (Object.getOwnPropertyDescriptor(target, key)?.value !== value) return;
+    if (own) Object.defineProperty(target, key, own); else delete target[key];
+  });
+}
+function restoreMethods(restore) { while (restore.length) restore.pop()(); }
+
+// r180 creates and submits these encoders in backend methods. Limit the overrides
+// to those methods so commands a scene records for later submission stay untouched.
+function webGpuTimer(backend) {
+  const {device} = backend;
+  const maxPasses = 128, restore = [], resources = [], ownedEncoders = new WeakSet();
+  let count = 0, valid = true, collecting = true, ms;
+  function dispose() {
+    collecting = valid = false;
+    restoreMethods(restore);
+    while (resources.length) resources.pop().destroy();
+  }
+  try {
+    const querySet = device.createQuerySet({type:'timestamp', count:maxPasses * 2});
+    resources.push(querySet);
+    function markPass(scope, encoder) {
+      intercept(scope, encoder, 'beginRenderPass', begin => function (descriptor) {
+        if (collecting && (count === maxPasses || descriptor.timestampWrites)) valid = false;
+        if (!collecting || !valid) return begin.call(this, descriptor);
+        const start = 2 * count++;
+        return begin.call(this, {...descriptor, timestampWrites:{querySet,
+          beginningOfPassWriteIndex:start, endOfPassWriteIndex:start + 1}});
+      });
+    }
+    for (const [method, labelFor] of [['beginRender', context => 'renderContext_' + context.id], ['clear', () => 'clear']]) {
+      intercept(restore, backend, method, original => function (...args) {
+        if (this !== backend || !collecting || !valid) return original.apply(this, args);
+        const scope = [], label = labelFor(args[0]);
+        try {
+          intercept(scope, device, 'createCommandEncoder', create => function (descriptor) {
+            const encoder = create.call(this, descriptor);
+            if (this === device && descriptor?.label === label) {
+              ownedEncoders.add(encoder);
+              try { markPass(scope, encoder); } catch { valid = false; }
+            }
+            return encoder;
+          });
+        } catch { valid = false; }
+        try { return original.apply(this, args); }
+        finally { restoreMethods(scope); }
+      });
+    }
+    // Array-camera passes and a pass reopened after a framebuffer copy reuse an
+    // encoder from beginRender. Instrument that encoder only while Three uses it.
+    for (const [method, contextIndex] of [['finishRender', 0], ['copyFramebufferToTexture', 1]]) {
+      intercept(restore, backend, method, original => function (...args) {
+        if (this !== backend || !collecting || !valid) return original.apply(this, args);
+        const scope = [];
+        try {
+          const encoder = backend.get(args[contextIndex]).encoder;
+          if (ownedEncoders.has(encoder)) markPass(scope, encoder);
+        } catch { valid = false; }
+        try { return original.apply(this, args); }
+        finally { restoreMethods(scope); }
+      });
+    }
+    return {dispose, read:() => valid ? ms : null, end() {
+      collecting = false; restoreMethods(restore);
+      if (!valid || !count) { valid = false; return; }
+      const size = count * 16;
+      const resolve = device.createBuffer({size, usage:GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC});
+      resources.push(resolve);
+      const result = device.createBuffer({size, usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+      resources.push(result);
+      const encoder = device.createCommandEncoder();
+      encoder.resolveQuerySet(querySet, 0, count * 2, resolve, 0);
+      encoder.copyBufferToBuffer(resolve, 0, result, 0, size);
+      device.queue.submit([encoder.finish()]);
+      result.mapAsync(GPUMapMode.READ).then(() => {
+        if (!valid) return;
+        const times = new BigUint64Array(result.getMappedRange());
+        let ns = 0n;
+        for (let i = 0; i < times.length; i += 2) {
+          if (times[i] === 0n || times[i + 1] < times[i]) { valid = false; break; }
+          ns += times[i + 1] - times[i];
+        }
+        result.unmap();
+        ms = Number(ns) / 1e6;
+      }).catch(() => { valid = false; });
+    }};
+  } catch { dispose(); return null; }
+}
+
+// GPU_DISJOINT_EXT is read-to-clear. Keep a generation for host samples and
+// preserve any host-observed event until the scene reads it for itself.
+function shareWebGlDisjoint(gl, parameter) {
+  const restore = [];
+  let generation = 0, unreadByScene = false, sharedGetParameter, readNative;
+  const observe = value => { if (value === true) generation++; return value; };
+  intercept(restore, gl, 'getParameter', original => {
+    readNative = () => original.call(gl, parameter);
+    return sharedGetParameter = function (p) {
+      const value = original.apply(this, arguments);
+      if (this !== gl || p !== parameter || typeof value !== 'boolean') return value;
+      const disjoint = observe(value) || unreadByScene;
+      unreadByScene = false;
+      return disjoint;
+    };
+  });
+  return {checkpoint() {
+    // If the scene replaces the shared getter, do not consume a flag we cannot relay.
+    if (gl.getParameter !== sharedGetParameter || gl.isContextLost()) return null;
+    const value = observe(readNative());
+    if (value === true) unreadByScene = true;
+    return typeof value === 'boolean' ? generation : null;
+  }, dispose:() => restoreMethods(restore)};
+}
+
+// Use native timestamp markers if available. With elapsed-only devices the target
+// is private to the panel for exactly one native GPU call, never across scene callbacks.
+function webGlTimer(gl, ext, timestamps, multiDraw, disjoint) {
+  const generation = disjoint.checkpoint();
+  if (generation === null) return null;
+  const restore = [], queries = [], elapsed = ext.TIME_ELAPSED_EXT;
+  let valid = true, collecting = true;
+  function end() { collecting = false; restoreMethods(restore); }
+  function dispose() { end(); for (const query of queries.splice(0)) gl.deleteQuery(query); }
+  function wrap(original) {
+    return function(...args) {
+      if (!collecting || !valid) return original.apply(this,args);
+      // A cached beginQuery function can bypass a JS wrapper. Ask the context itself.
+      if (queries.length >= (timestamps ? 1024 : 512) || (!timestamps && gl.getQuery(elapsed,gl.CURRENT_QUERY))) {
+        valid = false;
+        return original.apply(this,args);
+      }
+      let first, last;
+      try {
+        first = gl.createQuery(); if (!first) throw Error(); queries.push(first);
+        if (timestamps) {
+          last = gl.createQuery(); if (!last) throw Error(); queries.push(last);
+          ext.queryCounterEXT(first,ext.TIMESTAMP_EXT);
+        } else gl.beginQuery(elapsed,first);
+      } catch { valid = false; return original.apply(this,args); }
+      try { return original.apply(this,args); }
+      finally {
+        try {
+          if (timestamps) ext.queryCounterEXT(last,ext.TIMESTAMP_EXT);
+          else if (gl.getQuery(elapsed,gl.CURRENT_QUERY) === first) gl.endQuery(elapsed);
+          else valid = false;
+        } catch { valid = false; }
+      }
+    };
+  }
+  try {
+    for (const key of ['drawArrays','drawElements','drawArraysInstanced','drawElementsInstanced','drawRangeElements',
+      'clear','clearBufferfv','clearBufferiv','clearBufferuiv','clearBufferfi','blitFramebuffer','generateMipmap']) intercept(restore,gl,key,wrap);
+    if (multiDraw) for (const key of ['multiDrawArraysWEBGL','multiDrawElementsWEBGL','multiDrawArraysInstancedWEBGL','multiDrawElementsInstancedWEBGL']) {
+      if (typeof multiDraw[key] === 'function') intercept(restore,multiDraw,key,wrap);
+    }
+    return {end, dispose, read() {
+      if (!valid || gl.isContextLost() || !queries.length) return null;
+      let ns = 0;
+      for (let i = 0; i < queries.length; i++) {
+        if (!gl.getQueryParameter(queries[i],gl.QUERY_RESULT_AVAILABLE)) return undefined;
+        const value = gl.getQueryParameter(queries[i],gl.QUERY_RESULT);
+        if (!Number.isFinite(value) || value < 0) return null;
+        ns += timestamps && i % 2 === 0 ? -value : value;
+      }
+      return ns >= 0 && disjoint.checkpoint() === generation ? ns / 1e6 : null;
+    }};
+  } catch { dispose(); return null; }
+}
+function timerSource(renderer) {
+  try {
+    const device = renderer.backend.device;
+    if (device) return device.features.has('timestamp-query') ? () => webGpuTimer(renderer.backend) : null;
+    const gl = renderer.getContext(), ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    if (!ext) return null;
+    const timestamps = typeof ext.queryCounterEXT === 'function' && gl.getQuery(ext.TIMESTAMP_EXT,ext.QUERY_COUNTER_BITS_EXT) > 0;
+    if (!timestamps && !(gl.getQuery(ext.TIME_ELAPSED_EXT,ext.QUERY_COUNTER_BITS_EXT) > 0)) return null;
+    const multiDraw = gl.getExtension('WEBGL_multi_draw');
+    const disjoint = shareWebGlDisjoint(gl, ext.GPU_DISJOINT_EXT);
+    return Object.assign(() => webGlTimer(gl,ext,timestamps,multiDraw,disjoint), {dispose:disjoint.dispose});
+  } catch { return null; }
+}
+// Capture an entire synchronous stage, including all offscreen renders inside update().
+// A separately drawn overlay contributes a second timer only on frames that redraw it.
+function captureGpu(frame, gpu, run) {
+  if (!frame || frame.invalid) return run();
+  let query;
+  try { if (!gpu.renderer.backend.trackTimestamp) query = gpu.startTimer?.(); } catch { /* unsupported */ }
+  if (!query) { frame.invalid = true; return run(); }
+  frame.queries.push(query);
+  try { return run(); }
+  finally { try { query.end(); } catch { frame.invalid = true; } }
+}
+function createGpuTiming(gpu) {
+  const windowMs = 500;
+  let pending, due = 0, latestLiveFrame = 0, samples = [], unavailable = false;
+  function discard(frame) {
+    if (!frame || pending !== frame) return;
+    pending = undefined;
+    for (const query of frame.queries) cleanup(() => query.dispose?.());
+  }
+  function reset() { discard(pending); samples = []; due = 0; unavailable = false; }
+  function poll(now) {
+    const frame = pending;
+    if (!frame?.presented || now < frame.nextPoll) return;
+    frame.nextPoll = now + 32;
+    let values;
+    if (!frame.invalid) try {
+      values = frame.queries.map(query => query.read());
+    } catch { /* unavailable */ }
+    if (values?.length && !values.includes(null)) {
+      if (values.includes(undefined) && now - frame.at <= windowMs) return;
+      if (values.every(v => Number.isFinite(v) && v >= 0)) {
+        samples = samples.filter(s => latestLiveFrame - s.at <= windowMs);
+        samples.push({at:frame.at, ms:values.reduce((sum, v) => sum + v, 0)}); unavailable = false; discard(frame); return;
+      }
+    }
+    // A missed query does not invalidate earlier successful measurements.
+    unavailable = true; discard(frame);
+  }
+  return {reset, discard, begin() {
+    const now = performance.now(); poll(now);
+    if (!gpu.startTimer || pending || now < due) return;
+    due = now + 125;
+    return pending = {at:now, nextPoll:now, queries:[]};
+  }, present(frame, live) {
+    if (live) latestLiveFrame = performance.now();
+    if (frame) { frame.presented = true; frame.at = latestLiveFrame; }
+  }, snapshot() {
+    poll(performance.now()); samples = samples.filter(s => latestLiveFrame - s.at <= windowMs);
+    const supported = gpu.startTimer && !gpu.isDeviceLost();
+    if (supported && samples.length) return {gpuMs:samples.reduce((sum, s) => sum + s.ms, 0) / samples.length, gpuStatus:'ready'};
+    return {gpuMs:null, gpuStatus:supported && !unavailable ? 'pending' : 'unavailable'};
+  }};
+}
+
+// Whole-scene geometry, including hidden objects, materials and batch instances.
+function sceneInventory(...scenes) {
+  let instances = 0, triangles = 0;
+  for (const scene of scenes) scene?.traverse(object => {
+    if (!object.isMesh) return;
+    if (object.isBatchedMesh) {
+      // r180 has no public iterator over live IDs. Deletion leaves holes, and
+      // the last multi-draw list omits culled/hidden slots. These are the same
+      // live slots and geometry ranges that BatchedMesh.onBeforeRender reads.
+      for (const slot of object._instanceInfo) {
+        if (!slot.active) continue;
+        instances++;
+        triangles += Math.floor(object._geometryInfo[slot.geometryIndex].count / 3);
+      }
+      return;
+    }
+    const {geometry, material} = object;
+    // Both host backends use r180 RenderObject.getDrawParameters. The geometry
+    // overrides Mesh.count. Its default Infinity declares no finite draw count.
+    const requested = geometry?.isInstancedBufferGeometry ? geometry.instanceCount : object.count ?? 1;
+    const count = Number.isFinite(requested) ? Math.max(0, Math.floor(requested)) : 0;
+    instances += count;
+    if (count && geometry) triangles += count * meshRangeTriangles(geometry, material);
+  });
+  return {instances, triangles};
+}
+
+function meshRangeTriangles(geometry, material) {
+  const {start, count} = geometry.drawRange;
+  const first = Math.max(0, start);
+  const end = Math.min(start + count, geometry.index?.count ?? geometry.attributes.position?.count ?? Infinity);
+  if (!Array.isArray(material)) return completeTriangles(end - first);
+  let triangles = 0;
+  for (const group of geometry.groups) {
+    if (!material[group.materialIndex]) continue;
+    triangles += completeTriangles(Math.min(end, group.start + group.count) - Math.max(first, group.start));
+  }
+  return triangles;
+}
+
+function completeTriangles(elements) {
+  return Number.isFinite(elements) ? Math.max(0, Math.floor(elements / 3)) : 0;
+}
+
 
 let trackAssetMaterials;
 async function loadAssets(offer, scope) {
@@ -198,31 +484,57 @@ async function prepare(board, dimension, offer, scope, allocate, requiredBackend
   signal.throwIfAborted();
   if (!instance?.scene?.isScene || !instance.camera?.isCamera || typeof instance.update !== 'function' ||
       (instance.dispose !== undefined && typeof instance.dispose !== 'function')) throw Error('createScene 必须提供 scene、camera 和同步 update(frame)');
-  let staged = false, firstFrame = true;
-  function stage(frame, validateSubmission = false) {
-    staged = false; gpu.check();
+  const timing = createGpuTiming(gpu);
+  resources.defer(timing.reset);
+  let staged = false, firstFrame = true, stagedSample, stagedLive = false;
+  function abort() {
+    timing.discard(stagedSample);
+    stagedSample = undefined;
+    staged = false;
+  }
+  function stage(frame, validateSubmission = false, live = false, measure = run => run()) {
+    abort(); gpu.check();
     if (createParts && !parts) {
       createParts(previous());
       previous = undefined;
     }
-    const sample = structuredClone(frame);
-    const result = instance.update(sample);
-    if (result?.then) { Promise.resolve(result).catch(()=>{}); throw Error('画法 update(frame) 不得异步'); }
-    parts?.update(sample, validateSubmission);
-    draw(validateSubmission);
+    stagedLive = live;
+    stagedSample = live ? timing.begin() : undefined;
+    try {
+      captureGpu(stagedSample,gpu,() => {
+        measure(() => {
+          const sample = structuredClone(frame);
+          const result = instance.update(sample);
+          if (result?.then) { Promise.resolve(result).catch(()=>{}); throw Error('画法 update(frame) 不得异步'); }
+          parts?.update(sample, validateSubmission);
+        }, 'update');
+        drawScene(validateSubmission);
+      });
+    } catch (err) { abort(); throw err; }
   }
   function draw(validateSubmission) {
-    staged = false;
+    abort(); stagedLive = false;
+    drawScene(validateSubmission);
+  }
+  function drawScene(validateSubmission) {
     if (firstFrame || validateSubmission) trackAssetMaterials?.(instance.scene);
-    gpu.check(); renderer.setRenderTarget(null); renderer.render(instance.scene, instance.camera); gpu.check();
+    gpu.check(); renderer.setRenderTarget(null);
+    renderer.render(instance.scene, instance.camera); gpu.check();
     if (firstFrame || validateSubmission) gpu.checkSubmission();
     if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
     snapshot.drawImage(renderer.domElement, 0, 0); staged = true; firstFrame = false;
   }
-  return {hash,offer,surface,gpu,get parts(){return parts;},stage,draw,isDeviceLost:gpu.isDeviceLost,probe:gpu.probe,abort(){staged = false;},present(front) {
-    gpu.check(); if (!staged) throw Error('没有通过预检的 Three 绘制帧');
-    if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
-    front.paint(image); staged = false; // never rerun user code to present a validated frame
+  function performanceSnapshot() {
+    return {...timing.snapshot(), ...sceneInventory(instance.scene)};
+  }
+  return {hash,offer,surface,gpu,get parts(){return parts;},stage,draw,performanceSnapshot,isDeviceLost:gpu.isDeviceLost,probe:gpu.probe,abort,present(front) {
+    try {
+      gpu.check(); if (!staged) throw Error('没有通过预检的 Three 绘制帧');
+      if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
+      front.paint(image); // never rerun user code to present a validated frame
+      timing.present(stagedSample, stagedLive);
+      stagedSample = undefined; staged = false;
+    } catch (err) { abort(); throw err; }
   },close(){scope.controller.abort();}};
 }
 
@@ -320,7 +632,8 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
     } catch (e) { scope.controller.abort(); throw e; }
   }
   function current() { if (closed) throw Error('浏览器画法宿主已关闭'); return active; }
-  return {board,get surface(){return current().surface;},stage(frame){current().stage(frame);},present(){current().present(front);},
+  return {board,get surface(){return current().surface;},stage(frame,measure){current().stage(frame,false,frame.phase === 'playing',measure);},present(){current().present(front);},
+    performanceSnapshot:() => current().performanceSnapshot(),
     abort(){active?.abort();},candidate,inspect(){return {hash:active?.hash??null,contextId:active?.surface.contextId??null,backend:active?.surface.backend??null,...(active?.parts?{parts:Object.keys(active.parts.manifest.entries)}:{})};},
     close(){if (closed) return; closed = true; for (const scope of pending) scope.controller.abort(); active.close(); active = null; front.close();}};
 }

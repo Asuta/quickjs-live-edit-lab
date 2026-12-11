@@ -3,6 +3,8 @@ import {createHud,validateHud} from '/hud.mjs';
 import {createListenerHost} from '/listener-host.mjs';
 import {captureInput,createInputHost,mergeInput,releaseSummary} from '/input-host.mjs';
 import {createStyleHost} from '/style-host.mjs';
+import {createPerformancePanel} from '/performance-panel.mjs';
+import {createPerformanceSampler} from '/performance-sampler.mjs';
 
 // Presentation only: lifetime and ordering do not consult the VM or the gameplay clock.
 function createReleaseFeed(region){
@@ -88,9 +90,11 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   if(first?.protocol!==3)throw Error('需要场景协议 3，无法使用旧宿主');
   const {requireOffer,requireMigrationEngine,declaration,applyRelease}=await import('/migration-host.mjs');
   requireOffer(first);bootstrap.stage='boot.graphics';bootstrap.renderHash=browserRender?first.render?.hash:first.paintHash;
+  const performance=createPerformanceSampler();
   const original=$('board'),display=await openSurface(original,dimension,renderer,first.render),session=bootstrap.session;
   onClose(()=>display.close?.());
-  const board=display.board??original;
+  const board=display.board??original,performancePanel=createPerformancePanel(board);
+  onClose(()=>performancePanel.close());
   bootstrap.surface=display.surface;
   bootstrap.stage='boot.engine';
   const engine=(source,options)=>window.createEngine(wasm,[{file:'game.mjs',source,plainGame:true}],options);
@@ -112,6 +116,15 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   onClose(()=>{closed=true;stop();deferredInput.length=0;});
   const hud=$('game-hud'),presentHud=hud&&createHud(hud),legacyScore=$('score');
   const phases={ready:'待开始',playing:'进行中',paused:'已暂停',won:'已完成',lost:'已结束'};
+  function updatePerformance(presented=false,refresh=false){
+    const phase=fault?'fault':document.hidden?'hidden':holding?'holding':frame?.phase??'ready';
+    const sample=performance.update(phase,{presented,refresh});
+    if(!sample)return;
+    // Diagnostics are deliberately outside of the game's draw/fault boundary.
+    try{
+      performancePanel.show({...sample,...display.performanceSnapshot?.()});
+    }catch(error){console.warn('性能面板采样失败',error);}
+  }
   function checkFrame(offer,f){
     if(!f||f.frameSchema!==offer.schema||!Object.hasOwn(phases,f.phase)||!Number.isFinite(f.score)||!Number.isInteger(f.round))
       throw Error('帧缺少约定的 schema、phase、score 或 round');
@@ -127,25 +140,27 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     if(!pendingFrame&&!inputHost.hasPending()&&frame?.phase!=='playing'){stop();return;}
     if(raf===null&&!inFrame)raf=requestAnimationFrame(loop);
   }
-  function hold(){holding=true;stop();}
+  function hold(){holding=true;stop();updatePerformance();}
   function replayDeferredInput(){
     if(!holding&&!closed&&!fault)for(const {signal,metadata} of deferredInput.splice(0))command(signal,undefined,metadata);
   }
   function resume(){
     holding=false;replayDeferredInput();
-    clock();resumed();
+    clock();resumed();updatePerformance();
   }
   const touchButtons=[...document.querySelectorAll('[data-hold]')].filter(b=>!hud?.contains(b));
   function syncFrame(f){
     // Retiring a held HUD button may deliver a release and schedule another frame.
     frame=f;pendingFrame=null;pendingInput=undefined;
-    const pressed=Array.isArray(f.pressedControls)?f.pressedControls:[];
-    presentHud?.(f.hud,pressed);
-    for(const b of touchButtons)b.classList.toggle('pressed',pressed.includes(b.dataset.hold));
-    if(legacyScore)legacyScore.textContent=f.score;
-    $('phase').textContent=phases[f.phase];
-    $('primary').disabled=f.phase==='playing';$('primary').textContent=({ready:'开始',paused:'继续',won:'再玩一局',lost:'再玩一局'})[f.phase]??'进行中';
-    $('pause').disabled=f.phase!=='playing'&&f.phase!=='paused';$('pause').textContent=f.phase==='paused'?'继续':'暂停';
+    performance.measure(()=>{
+      const pressed=Array.isArray(f.pressedControls)?f.pressedControls:[];
+      presentHud?.(f.hud,pressed);
+      for(const b of touchButtons)b.classList.toggle('pressed',pressed.includes(b.dataset.hold));
+      if(legacyScore)legacyScore.textContent=f.score;
+      $('phase').textContent=phases[f.phase];
+      $('primary').disabled=f.phase==='playing';$('primary').textContent=({ready:'开始',paused:'继续',won:'再玩一局',lost:'再玩一局'})[f.phase]??'进行中';
+      $('pause').disabled=f.phase!=='playing'&&f.phase!=='paused';$('pause').textContent=f.phase==='paused'?'继续':'暂停';
+    },'hud');
     onFrame?.(f);clock();
   }
   class DrawError extends Error {
@@ -161,39 +176,59 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   function resumed(){if(!holding&&!fault&&pausedStage){pausedStage=null;diagnostics.recovered('runtime',context());}}
   function presentLive(f){
     checkFrame(active,f);
-    try{display.stage(browserRender?f:painter.draw(f,display.surface));display.present();}
+    try{
+      performance.measure(()=>{
+        if(browserRender)display.stage(f,performance.measure);
+        else display.stage(performance.measure(()=>painter.draw(f,display.surface),'update'));
+        display.present();
+      },'submit');
+    }
     catch(e){throw new DrawError(e,f);}
     syncFrame(f);
   }
-  function render(){presentLive(vm.frame(lane));}
+  function render(){
+    performance.measure(()=>presentLive(performance.measure(()=>vm.frame(lane),'game')));
+    updatePerformance(true);
+  }
   function freeze(e,stage='game.frame',extra,privateInput=false){
     if(closed)return;
     const drawing=e instanceof DrawError;
     fault=drawing?'render':'game';pausedStage=drawing&&!stage.startsWith('publish.')?'render.draw':stage;
     diagnostics.failed('runtime',pausedStage,privateInput?'文本输入处理失败':drawing?e.cause:e,context(extra,drawing?e.frame:undefined));
-    stop();$('notice').textContent='运行出错，保留最后画面：'+errorMessage(e);
+    stop();$('notice').textContent='运行出错，保留最后画面：'+errorMessage(e);updatePerformance();
   }
   function loop(now){
-    let stage='input.beforeFrame',metadata;
     raf=null;inFrame=true;
     try{
+      if(performance.measure(()=>advance(now)))updatePerformance(true);
+    }finally{inFrame=false;clock();}
+  }
+  function advance(now){
+    let stage='input.beforeFrame',metadata;
+    try{
       if(closed||fault||holding||document.hidden)return;
-      inputHost.flush(); // Sample batched devices before this turn's fixed ticks, not in a second rAF.
+      performance.measure(()=>inputHost.flush(),'input'); // Sample batched devices before this turn's fixed ticks, not in a second rAF.
       if(closed||fault||holding||document.hidden)return;
       metadata=pendingInput;
       let f=pendingFrame??frame,shouldPresent=pendingFrame!==null;
       if(f.phase==='playing'){
         const step=1000/60;debt+=last===null?0:Math.min(now-last,step*4);last=now;
         while(debt>=step&&f.phase==='playing'){
-          debt-=step;stage='game.tick';vm.tick(lane);stage='game.frame';f=vm.frame(lane);shouldPresent=true;
+          debt-=step;stage='game.tick';
+          f=performance.measure(()=>{vm.tick(lane);stage='game.frame';return vm.frame(lane);},'game');
+          shouldPresent=true;
         }
       }
       // Only ordinary live draws are coalesced; boot, editor and validated releases still
       // present synchronously before reporting success. Paused input gets one display turn.
       stage='game.frame';if(shouldPresent)presentLive(f);
-    }catch(e){freeze(e,stage,metadata?.fields,metadata?.privateInput);}finally{inFrame=false;clock();}
+      return shouldPresent;
+    }catch(e){freeze(e,stage,metadata?.fields,metadata?.privateInput);}
   }
   function command(signal,event,metadata){
+    return performance.measure(()=>handleCommand(signal,event,metadata),'input');
+  }
+  function handleCommand(signal,event,metadata){
     if(closed)return;
     metadata??=captureInput(event??{type:signal==='clear'?'clear':undefined});
     if(holding){deferredInput.push({signal,metadata});return;}
@@ -227,6 +262,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
         }
       }
     },clock,{
+      measureInput:run=>performance.measure(run,'input'),
       unavailable:e=>diagnostics.failed('input.install','input.install',e,context()),
       eventFailed(issue,e,metadata){
         adapterFailures.add(issue);
@@ -283,7 +319,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
           try{if(graphics)graphics.commit();else display.present();}
           catch(e){throw new DrawError(e,f);}
           if(projectedBytes!==undefined)presentedProjectionPeak=Math.max(presentedProjectionPeak,projectedBytes);
-          syncFrame(f);
+          syncFrame(f);updatePerformance(false,true);
         },freeze,
         install(next,trial,decl){
           active=next;activeDeclaration=decl;edition++;
@@ -354,7 +390,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
         f=vm.frame(lane);checkFrame(active,f);await graphics.validate(f);signal.throwIfAborted();
         stage='render.present';graphics.commit();installed=true;
         if(fault==='render')fault=null;
-        syncFrame(f);resumed();report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);
+        syncFrame(f);updatePerformance(false,true);resumed();report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);
         if(previousHash!==offer.hash)releaseFeed.add(releaseLabels.paintHash);
       }catch(e){
         if(!signal.aborted){
@@ -402,7 +438,8 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   }
   stream.addEventListener('input',e=>void inputHost.update(JSON.parse(e.data)));
   stream.onopen=()=>{void diagnostics.retry();$('network').textContent='热更新已连接';};stream.onerror=()=>{$('network').textContent='重连中 · 可继续玩';};
-  document.addEventListener('visibilitychange',clock);onClose(()=>document.removeEventListener('visibilitychange',clock));
+  const visibility=()=>{clock();updatePerformance();};
+  document.addEventListener('visibilitychange',visibility);onClose(()=>document.removeEventListener('visibilitychange',visibility));
   window.gameLab={inspect:()=>({frame:vm.frame(lane),surface:display.surface,input:inputHost.inspect(),...(browserRender?{render:display.inspect()}:{}),edition,bundle:active.bundle,revision:vm.revision(),mounts:vm.starts(),
     sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),fault,latestReports:structuredClone(latestReports),reports:structuredClone(reports)})};
   onClose(()=>{delete window.gameLab;});

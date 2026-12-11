@@ -176,15 +176,11 @@ async function swap(project,pages,source,kind,stage,game){
     return now;
   }));
 }
-// Read compositor screenshots, not WebGL's transient back buffer or adapter diagnostics.
-// Isolate the bright teal player from the darker blue track. Include the outer columns
-// so the measured silhouette also detects clipping at the orthographic movement limits.
+// Read the player's persistent front canvas, not the private staging target or DOM overlays.
+// Include the outer columns to detect clipping at the orthographic movement limits.
 async function pixels(p){
-  const png=(await p.locator('#board').screenshot({style:'#release-feed {visibility:hidden !important}'})).toString('base64');
-  return p.evaluate(async data=>{
-    const bmp=await createImageBitmap(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],{type:'image/png'}));
-    const canvas=new OffscreenCanvas(bmp.width,bmp.height),ctx=canvas.getContext('2d');ctx.drawImage(bmp,0,0);bmp.close();
-    const {width,height}=canvas,rgba=ctx.getImageData(0,0,width,height).data;
+  return p.locator('#board').evaluate(async canvas=>{
+    const {width,height}=canvas,rgba=canvas.getContext('2d').getImageData(0,0,width,height).data;
     const margin=12,corner=4*(margin*width+margin),background=Array.from(rgba.slice(corner,corner+3));
     let playerPixels=0,minX=width,maxX=-1;
     for(let y=margin;y<height-margin;y++)for(let x=0;x<width;x++){
@@ -195,7 +191,7 @@ async function pixels(p){
     }
     const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',rgba)),b=>b.toString(16).padStart(2,'0')).join('');
     return {background,playerPixels,minX,maxX,width,digest};
-  },png);
+  });
 }
 function assertPlayerVisible(picture,frame,dimension){
   assert.ok(picture.playerPixels>100,`missing teal player at x=${frame.player.x}: ${picture.playerPixels} pixels`);

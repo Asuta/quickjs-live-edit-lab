@@ -88,6 +88,44 @@ try{
   try{await verifySizeUpgrade({page:sizePage,url,source:await read('game.mjs'),inspect,change});}
   finally{await sizePage.close();}
   await verifyFramePacing(browser,{dir:project,url},'2d');
+  const perfPage=await open(url,true);
+  try{
+    const panel=perfPage.locator('.qjs-performance-panel');
+    await expect(panel).toBeVisible();
+    await expect(panel).toHaveCSS('position','absolute');
+    await expect(panel).toHaveCSS('pointer-events','none');
+    assert.equal(await panel.evaluate(p=>p.parentElement.querySelector('#board')?.id),'board');
+    await expect(panel).toContainText(/GPU\s*不可用/);
+    await expect(panel).toHaveAttribute('data-phase','ready');
+    await perfPage.locator('#primary').evaluate(button=>button.click());
+    await perfPage.clock.runFor(900);
+    await expect(panel).toHaveAttribute('data-phase','playing');
+    await expect(panel).toContainText(/帧间隔\s*\d+[.]\d+\s*ms/);
+    await expect(panel).toContainText(/CPU\s*\d+[.]\d+\s*ms/);
+    for(const label of ['输入','玩法','更新','提交','HUD'])await expect(panel).toContainText(new RegExp(`${label}\\s*\\d+\\.\\d{2}`));
+    await expect(panel).toContainText(/物理\s*—/);
+    // The adapter's bare board pointerdown handler focuses the canvas without sending a command.
+    // Advance the test clock only inside that callback so its CPU cost has exactly one source.
+    await perfPage.evaluate(()=>{
+      const board=document.getElementById('board'), now=performance.now.bind(performance);
+      let workMs=0;
+      Object.defineProperty(performance,'now',{configurable:true,value:()=>now()+workMs});
+      board.focus=()=>{workMs+=12;};
+      try { board.dispatchEvent(new PointerEvent('pointerdown')); } finally { delete board.focus; }
+    });
+    await perfPage.clock.runFor(200);
+    const inputTiming=await panel.innerText();
+    const inputMs=Number(/输入\s+(\d+\.\d+)/.exec(inputTiming)?.[1]);
+    const cpuMs=Number(/CPU\s+(\d+\.\d+)/.exec(inputTiming)?.[1]);
+    assert.ok(inputMs>0 && cpuMs>=inputMs, `isolated device work belongs to input and total CPU: ${inputTiming}`);
+    await perfPage.keyboard.press('Escape');await perfPage.clock.runFor(100);
+    await expect(panel).toHaveAttribute('data-phase','paused');
+    const paused=await panel.innerText();
+    await perfPage.clock.runFor(2000);
+    assert.equal(await panel.innerText(),paused,'no frame or timer samples an idle game');
+    assert.doesNotMatch(paused,/NaN|三角面/);
+    console.log('PASS performance panel: Canvas 2D, passive overlay, mean frame and CPU times, unavailable GPU and stable pause');
+  }finally{await perfPage.close();}
   const p=await open(url,true);assert.equal((await fetch(url+'edit/sessions')).status,404); // opt-in tools are off
   const feed=p.locator('#release-feed'), entries=feed.locator('.release-note');
   assert.equal(await feed.count(),1);assert.equal(await entries.count(),0);

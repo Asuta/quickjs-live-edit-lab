@@ -30,6 +30,7 @@ export function mergeInput(previous,next){
 
 // Stable loader. Each trusted, same-origin input policy gets a revocable set of DOM listeners.
 export function createInputHost(ui, report, requestFrame, diagnostics={}) {
+  const {measureInput = run => run()} = diagnostics;
   let active=null, ticket=0, closed=false, last=null;
   function notify(kind, offered, detail, summary) {
     last={kind, offered, active:active?.hash??null, detail};
@@ -52,8 +53,7 @@ export function createInputHost(ui, report, requestFrame, diagnostics={}) {
         if (!preparing||typeof fn!=='function'||typeof type!=='string'||++count>128) throw Error('输入监听声明无效');
         const listener=`event.${count}`;
         const failures=new Map();let sequence=0;
-        target.addEventListener(type,event=>{
-          if(active!==owner)return;
+        const dispatch=event=>{
           const previous=owner.current,metadata=mergeInput(previous,captureInput(event));
           // Each registration handles one event type. Distinguish its failing keys in memory
           // only; recovery and failure reports identify the episode with an opaque number.
@@ -74,6 +74,9 @@ export function createInputHost(ui, report, requestFrame, diagnostics={}) {
             const result=fn(event);
             if(result?.then)Promise.resolve(result).then(success,failure);else success();
           }catch(error){failure(error);throw error;}finally{owner.current=previous;}
+        };
+        target.addEventListener(type,event=>{
+          if(active===owner)measureInput(()=>dispatch(event));
         },{...options,signal:owner.scope.signal});
       };
       const beforeFrame=fn=>{
