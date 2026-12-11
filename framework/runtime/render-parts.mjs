@@ -142,13 +142,15 @@ export function partTrial(active, offer, manifest, factories, signal, bindAssets
   const sameSource = (active.offer.sourceHash ?? active.hash) === (offer.sourceHash ?? hash);
   let plan;
   return {hash, surface:active.surface, local:true,
-    async validate(frame) {
+    async validate(frame,mark) {
+      mark?.('scene.update',frame);
       plan?.close();
       await active.probe(() => {
         signal.throwIfAborted();
+        mark?.('scene.update',frame);
         plan = active.parts.plan(factories, manifest.entries, undefined, offer.assets, bindAssets, sameSource);
         plan.guardRetained();
-        plan.preview(structuredClone(frame), () => active.draw(true));
+        plan.preview(structuredClone(frame), () => active.draw(true,mark));
       });
     },
     present(front) {

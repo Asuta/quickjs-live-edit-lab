@@ -446,8 +446,9 @@ async function loadAssets(offer, scope) {
 }
 
 let nextContext = 0;
-async function prepare(board, dimension, offer, scope, allocate, requiredBackend, previous, sharedGPU) {
+async function prepare(board, dimension, offer, scope, allocate, requiredBackend, previous, sharedGPU, mark) {
   const {signal,resources} = scope;
+  mark?.('release');
   const hash = version(offer), module = await import(`/render/${hash}.mjs`);
   const manifest = offer.parts;
   if (module.renderParts && !manifest && !module.createRenderRoot) throw Error('渲染服务未提供部件清单');
@@ -467,18 +468,20 @@ async function prepare(board, dimension, offer, scope, allocate, requiredBackend
   const surface = Object.freeze({width:board.width,height:board.height,dimension,backend,protocol:1,contextId:gpu.contextId});
   let instance, parts, createParts;
   await gpu.probe(async () => {
+    mark?.('scene.update');
     instance = await createScene(Object.freeze({THREE,renderer,surface,resources,signal,assets:bindAssets?.('$root',resources)}));
     if (typeof instance?.dispose === 'function') resources.defer(() => instance.dispose());
     if (manifest) {
       const {createPartScene} = await import('/render-parts.mjs');
-      createParts = history => {
+      createParts = (history, markParts) => {
         signal.throwIfAborted();
+        markParts?.('scene.update');
         parts = createPartScene({THREE,surface,root:instance,owner,manifest,factories:module.renderParts,previous:history,assetBindings:offer.assets,bindAssets});
         resources.defer(parts.close);
         assetStage.controller.abort(); bindAssets = undefined;
       };
       // A paired projection captures running history only after resource preparation and hold.
-      if (typeof previous !== 'function') createParts(previous);
+      if (typeof previous !== 'function') createParts(previous,mark);
     } else { assetStage.controller.abort(); bindAssets = undefined; }
   });
   signal.throwIfAborted();
@@ -492,10 +495,12 @@ async function prepare(board, dimension, offer, scope, allocate, requiredBackend
     stagedSample = undefined;
     staged = false;
   }
-  function stage(frame, validateSubmission = false, live = false, measure = run => run()) {
+  function stage(frame, validateSubmission = false, live = false, measure = run => run(), mark) {
+    mark?.('draw.submit',frame);
     abort(); gpu.check();
     if (createParts && !parts) {
-      createParts(previous());
+      mark?.('scene.update',frame);
+      createParts(previous(),mark);
       previous = undefined;
     }
     stagedLive = live;
@@ -503,24 +508,28 @@ async function prepare(board, dimension, offer, scope, allocate, requiredBackend
     try {
       captureGpu(stagedSample,gpu,() => {
         measure(() => {
+          mark?.('scene.update',frame);
           const sample = structuredClone(frame);
           const result = instance.update(sample);
           if (result?.then) { Promise.resolve(result).catch(()=>{}); throw Error('画法 update(frame) 不得异步'); }
           parts?.update(sample, validateSubmission);
         }, 'update');
-        drawScene(validateSubmission);
+        drawScene(validateSubmission,mark);
       });
     } catch (err) { abort(); throw err; }
   }
-  function draw(validateSubmission) {
+  function draw(validateSubmission, mark) {
+    mark?.('draw.submit');
     abort(); stagedLive = false;
-    drawScene(validateSubmission);
+    drawScene(validateSubmission,mark);
   }
-  function drawScene(validateSubmission) {
+  function drawScene(validateSubmission,mark) {
+    mark?.('draw.submit');
     if (firstFrame || validateSubmission) trackAssetMaterials?.(instance.scene);
     gpu.check(); renderer.setRenderTarget(null);
     renderer.render(instance.scene, instance.camera); gpu.check();
     if (firstFrame || validateSubmission) gpu.checkSubmission();
+    mark?.('draw.copy');
     if (snapshot.isContextLost?.()) throw Error('私有画面缓冲已丢失');
     snapshot.drawImage(renderer.domElement, 0, 0); staged = true; firstFrame = false;
   }
@@ -558,7 +567,8 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
 
   // The player serializes publications and holds the final gameplay frame during validation.
   // Editor previews and paired synthetic frames always run in a private scene.
-  async function candidate(offer, signal, requiredBackend, mode = 'render') {
+  async function candidate(offer, signal, requiredBackend, mode = 'render', mark) {
+    mark?.('release');
     current(); signal?.throwIfAborted();
     const hash = version(offer);
     if(requiredBackend!==undefined&&!['webgpu','webgl2'].includes(requiredBackend))throw Error('编辑预检后端无效');
@@ -595,12 +605,12 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
           const fresh = owner();
           sampleScope = fresh;
           scope.resources.defer(() => fresh.controller.abort());
-          samples = await cancellable(prepare(board,dimension,nextOffer,sampleScope,allocate,live.surface.backend),scope.signal);
+          samples = await cancellable(prepare(board,dimension,nextOffer,sampleScope,allocate,live.surface.backend,undefined,undefined,mark),scope.signal);
         }
         // An edited root can change renderer settings, so give it a private GPU.
         const historyAtCapture = partsRelease && live.parts && manifest ? () => live.parts.history() : history;
         trial = await cancellable(prepare(board,dimension,nextOffer,scope,allocate,requiredBackend,historyAtCapture,
-          sameRoot && !replaceLostDevice ? live.gpu : undefined),scope.signal);
+          sameRoot && !replaceLostDevice ? live.gpu : undefined,mark),scope.signal);
       }
       scope.signal.throwIfAborted();
       let committed = false, validating = false, validated = false;
@@ -616,7 +626,7 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
             // becomes presentable, and only once asynchronous GPU checks have succeeded.
             const target = !final && samples ? samples : trial;
             if (final && sampleScope) { sampleScope.controller.abort(); samples = sampleScope = null; }
-            await cancellable(target.local ? target.validate(frame,final) : target.probe(() => target.stage(frame,true)), scope.signal);
+            await cancellable(target.local ? target.validate(frame,mark) : target.probe(() => target.stage(frame,true,false,undefined,mark)), scope.signal);
             scope.signal.throwIfAborted(); validated = final;
           } catch (e) { trial.abort(); throw e; } finally { validating = false; }
         },
@@ -632,7 +642,7 @@ export async function createBrowserRenderHost(board, {dimension,offer}) {
     } catch (e) { scope.controller.abort(); throw e; }
   }
   function current() { if (closed) throw Error('浏览器画法宿主已关闭'); return active; }
-  return {board,get surface(){return current().surface;},stage(frame,measure){current().stage(frame,false,frame.phase === 'playing',measure);},present(){current().present(front);},
+  return {board,get surface(){return current().surface;},stage(frame,measure,mark){current().stage(frame,false,frame.phase === 'playing',measure,mark);},present(){current().present(front);},
     performanceSnapshot:() => current().performanceSnapshot(),
     abort(){active?.abort();},candidate,inspect(){return {hash:active?.hash??null,contextId:active?.surface.contextId??null,backend:active?.surface.backend??null,...(active?.parts?{parts:Object.keys(active.parts.manifest.entries)}:{})};},
     close(){if (closed) return; closed = true; for (const scope of pending) scope.controller.abort(); active.close(); active = null; front.close();}};

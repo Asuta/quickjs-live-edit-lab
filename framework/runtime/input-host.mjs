@@ -30,7 +30,7 @@ export function mergeInput(previous,next){
 
 // Stable loader. Each trusted, same-origin input policy gets a revocable set of DOM listeners.
 export function createInputHost(ui, report, requestFrame, diagnostics={}) {
-  const {measureInput = run => run()} = diagnostics;
+  const {measureInput=run=>run(),traceInstall=run=>run()}=diagnostics;
   let active=null, ticket=0, closed=false, last=null;
   function notify(kind, offered, detail, summary) {
     last={kind, offered, active:active?.hash??null, detail};
@@ -90,9 +90,9 @@ export function createInputHost(ui, report, requestFrame, diagnostics={}) {
       try {
         // Browser promises have no per-invocation context for this shared API. Outside
         // synchronous dispatch/flush, never infer the origin from an emitted action.
-        const result=installInput({...ui,on,beforeFrame,command:action=>{
+        const result=traceInstall(()=>installInput({...ui,on,beforeFrame,command:action=>{
           if(active===owner)ui.command(action,undefined,owner.current??privateMetadata);
-        }});
+        }}));
         if (result!==undefined||!count) throw Error('installInput 必须同步登记监听且不返回值');
       } finally { preparing=false; }
       const old=active;

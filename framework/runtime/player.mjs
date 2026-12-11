@@ -5,6 +5,7 @@ import {captureInput,createInputHost,mergeInput,releaseSummary} from '/input-hos
 import {createStyleHost} from '/style-host.mjs';
 import {createPerformancePanel} from '/performance-panel.mjs';
 import {createPerformanceSampler} from '/performance-sampler.mjs';
+import {createHangTrace} from '/hang-trace.mjs';
 
 // Presentation only: lifetime and ordering do not consult the VM or the gameplay clock.
 function createReleaseFeed(region){
@@ -83,19 +84,21 @@ async function openSurface(board,dimension,renderer,renderOffer){
   throw Error(`不支持的渲染配置：${dimension} / ${renderer}`);
 }
 
-async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close,diagnostics){
+async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'three':'canvas2d'},bootstrap,onClose,close,diagnostics,trace){
   const browserRender=renderer==='three';
   const [wasm,first]=await Promise.all([load('/engine.wasm').then(r=>r.arrayBuffer()),load('/scene').then(r=>r.json())]);
   Object.assign(bootstrap,{stage:'boot.protocol',protocol:first?.protocol,bundle:first?.bundle});
   if(first?.protocol!==3)throw Error('需要场景协议 3，无法使用旧宿主');
   const {requireOffer,requireMigrationEngine,declaration,applyRelease}=await import('/migration-host.mjs');
   requireOffer(first);bootstrap.stage='boot.graphics';bootstrap.renderHash=browserRender?first.render?.hash:first.paintHash;
+  trace.version(first.bundle,bootstrap.renderHash);
   const performance=createPerformanceSampler();
   const original=$('board'),display=await openSurface(original,dimension,renderer,first.render),session=bootstrap.session;
   onClose(()=>display.close?.());
   const board=display.board??original,performancePanel=createPerformancePanel(board);
   onClose(()=>performancePanel.close());
   bootstrap.surface=display.surface;
+  trace.version(first.bundle,bootstrap.renderHash,display.surface.backend);
   bootstrap.stage='boot.engine';
   const engine=(source,options)=>window.createEngine(wasm,[{file:'game.mjs',source,plainGame:true}],options);
   // Cancellation can wake a prepared release after pagehide. Let its finally block abort
@@ -106,7 +109,11 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   bootstrap.stage='boot.scene';
   const lane=vm.open('game'),catalog=new Map([[first.hash,0]]);
   bootstrap.mounts=vm.starts();
-  let activeDeclaration=declaration(vm.frame(lane));
+  function readFrame(){
+    trace.mark('frame.encode');
+    const next=vm.frame(lane);trace.mark('frame.encoded',next);return next;
+  }
+  let activeDeclaration=declaration(readFrame());
   const owned=createListenerHost(board,command),reports=[];onClose(()=>owned.close());
   let active=first,painter=vm.newPainter(first.paintSource),edition=1,seq=0,seen=first.bundle,frame;
   onClose(()=>{void pending.then(()=>painter.close());});
@@ -131,8 +138,17 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     validateHud(f.hud);
     if(f.hud?.length&&!hud)throw Error('显示 HUD 需要 #game-hud 容器');
   }
-  function stage(p,offer,f){
-    checkFrame(offer,f);display.stage(browserRender ? f : p.draw(f,display.surface));
+  function stageCanvas(p,f,measure=run=>run(),mark=trace.mark){
+    mark('scene.update',f);
+    const commands=measure(()=>p.draw(f,display.surface),'update');
+    mark('draw.submit',f);display.stage(commands);
+  }
+  function stage(p,offer,f){checkFrame(offer,f);stageCanvas(p,f);}
+  function present(f,commit,mark=trace.mark){
+    mark('draw.present',f);if(commit)commit();else display.present();trace.mark('draw.presented',f);
+  }
+  function updateTraceVersion(){
+    trace.version(active.bundle,browserRender?display.inspect().hash:active.paintHash,display.surface.backend);
   }
   function stop(){if(raf!==null)cancelAnimationFrame(raf);raf=last=null;debt=0;}
   function clock(){
@@ -140,18 +156,21 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     if(!pendingFrame&&!inputHost.hasPending()&&frame?.phase!=='playing'){stop();return;}
     if(raf===null&&!inFrame)raf=requestAnimationFrame(loop);
   }
-  function hold(){holding=true;stop();updatePerformance();}
+  function markRest(f=pendingFrame??frame){
+    trace.mark(fault?'fault':document.hidden?'hidden':holding?'release':f?.phase==='playing'?'between-frames':'idle',f);
+  }
+  function hold(){holding=true;trace.mark('release');stop();updatePerformance();}
   function replayDeferredInput(){
     if(!holding&&!closed&&!fault)for(const {signal,metadata} of deferredInput.splice(0))command(signal,undefined,metadata);
   }
   function resume(){
     holding=false;replayDeferredInput();
-    clock();resumed();updatePerformance();
+    clock();resumed();updatePerformance();markRest();
   }
   const touchButtons=[...document.querySelectorAll('[data-hold]')].filter(b=>!hud?.contains(b));
   function syncFrame(f){
     // Retiring a held HUD button may deliver a release and schedule another frame.
-    frame=f;pendingFrame=null;pendingInput=undefined;
+    trace.mark('hud.update',f);frame=f;pendingFrame=null;pendingInput=undefined;
     performance.measure(()=>{
       const pressed=Array.isArray(f.pressedControls)?f.pressedControls:[];
       presentHud?.(f.hud,pressed);
@@ -178,35 +197,37 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     checkFrame(active,f);
     try{
       performance.measure(()=>{
-        if(browserRender)display.stage(f,performance.measure);
-        else display.stage(performance.measure(()=>painter.draw(f,display.surface),'update'));
-        display.present();
+        if(browserRender)display.stage(f,performance.measure,trace.mark);
+        else stageCanvas(painter,f,performance.measure);
+        present(f);
       },'submit');
     }
     catch(e){throw new DrawError(e,f);}
     syncFrame(f);
   }
   function render(){
-    performance.measure(()=>presentLive(performance.measure(()=>vm.frame(lane),'game')));
-    updatePerformance(true);
+    performance.measure(()=>presentLive(performance.measure(readFrame,'game')));
+    trace.mark('performance.sample',frame);updatePerformance(true);markRest();
   }
   function freeze(e,stage='game.frame',extra,privateInput=false){
     if(closed)return;
     const drawing=e instanceof DrawError;
     fault=drawing?'render':'game';pausedStage=drawing&&!stage.startsWith('publish.')?'render.draw':stage;
+    trace.mark('fault',drawing?e.frame:undefined);
     diagnostics.failed('runtime',pausedStage,privateInput?'文本输入处理失败':drawing?e.cause:e,context(extra,drawing?e.frame:undefined));
     stop();$('notice').textContent='运行出错，保留最后画面：'+errorMessage(e);updatePerformance();
   }
   function loop(now){
     raf=null;inFrame=true;
     try{
-      if(performance.measure(()=>advance(now)))updatePerformance(true);
-    }finally{inFrame=false;clock();}
+      if(performance.measure(()=>advance(now))){trace.mark('performance.sample',frame);updatePerformance(true);}
+    }finally{inFrame=false;clock();markRest();}
   }
   function advance(now){
     let stage='input.beforeFrame',metadata;
     try{
       if(closed||fault||holding||document.hidden)return;
+      trace.mark('input.flush');
       performance.measure(()=>inputHost.flush(),'input'); // Sample batched devices before this turn's fixed ticks, not in a second rAF.
       if(closed||fault||holding||document.hidden)return;
       metadata=pendingInput;
@@ -215,7 +236,10 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
         const step=1000/60;debt+=last===null?0:Math.min(now-last,step*4);last=now;
         while(debt>=step&&f.phase==='playing'){
           debt-=step;stage='game.tick';
-          f=performance.measure(()=>{vm.tick(lane);stage='game.frame';return vm.frame(lane);},'game');
+          f=performance.measure(()=>{
+            trace.mark('game.tick',f);vm.tick(lane);trace.mark('game.ticked');
+            stage='game.frame';return readFrame();
+          },'game');
           shouldPresent=true;
         }
       }
@@ -239,10 +263,10 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
     }
     let stage='game.input';
     try{
-      vm.key(lane,typeof signal==='string'?signal:JSON.stringify(signal));
-      stage='game.frame';const next=vm.frame(lane);checkFrame(active,next);
+      trace.mark('input.command');vm.key(lane,typeof signal==='string'?signal:JSON.stringify(signal));
+      stage='game.frame';const next=readFrame();checkFrame(active,next);
       if(next.phase!==(pendingFrame??frame)?.phase){last=null;debt=0;}
-      pendingFrame=next;pendingInput=mergeInput(pendingInput,metadata);clock();
+      pendingFrame=next;pendingInput=mergeInput(pendingInput,metadata);clock();markRest(next);
     }catch(e){freeze(e,stage,metadata.fields,metadata.privateInput);}
   }
   const releaseFeed=createReleaseFeed($('release-feed'));onClose(()=>releaseFeed.close());
@@ -262,7 +286,14 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
         }
       }
     },clock,{
-      measureInput:run=>performance.measure(run,'input'),
+      measureInput(run){
+        trace.mark('input.command');
+        try{return performance.measure(run,'input');}finally{if(!inFrame)markRest();}
+      },
+      traceInstall(run){
+        trace.mark('input.install');
+        try{return run();}finally{markRest();}
+      },
       unavailable:e=>diagnostics.failed('input.install','input.install',e,context()),
       eventFailed(issue,e,metadata){
         adapterFailures.add(issue);
@@ -307,22 +338,28 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
       return;
     }
     const previous=active;
+    const markCandidate=trace.candidate(offer.bundle,browserRender?renderOffer?.hash:offer.paintHash);
     let graphics,result;
     try{
+      markCandidate('release');
       await applyRelease({offer,active,vm,lane,engine,owned,painter,catalog,activeDeclaration,isCurrent:current,
         prepareDisplay:browserRender?async()=>{
-          graphics=await display.candidate(renderOffer,signal,undefined,'paired');
+          graphics=await display.candidate(renderOffer,signal,undefined,'paired',markCandidate);
           if(current())hold();
         }:undefined,
-        stageFrame:browserRender?(p,target,f,final)=>{checkFrame(target,f);return graphics.validate(f,final);}:stage,
+        stageFrame(p,target,f,final){
+          markCandidate('scene.update',f);checkFrame(target,f);
+          if(browserRender)return graphics.validate(f,final);
+          stageCanvas(p,f,undefined,markCandidate);
+        },
         present(f,projectedBytes){
-          try{if(graphics)graphics.commit();else display.present();}
+          try{present(f,graphics?.commit,markCandidate);updateTraceVersion();}
           catch(e){throw new DrawError(e,f);}
           if(projectedBytes!==undefined)presentedProjectionPeak=Math.max(presentedProjectionPeak,projectedBytes);
           syncFrame(f);updatePerformance(false,true);
         },freeze,
         install(next,trial,decl){
-          active=next;activeDeclaration=decl;edition++;
+          active=next;activeDeclaration=decl;edition++;updateTraceVersion();
           if(trial){painter.close();painter=trial;}
           fault=null;
         },
@@ -335,7 +372,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
           if(r.stage==='applied')resumed();
         }});
       return result;
-    }finally{graphics?.close();}
+    }finally{graphics?.close();if(!browserRender)markRest();}
   }
   bootstrap.stage='boot.present';render();bootstrap.stage='boot.listeners';
   const tx=owned.prepare(first.bindings);tx.commit();receipt(first,{kind:'boot',stage:'boot',detail:'场景已就绪',after:frame,listenerDelta:tx.delta});
@@ -377,18 +414,19 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
       if(!offer.error&&offer.hash===previousHash&&fault!=='render'){
         report({kind:'synced',stage:'render.synced',detail:'当前浏览器画法已同步'},frame);return;
       }
+      const markCandidate=trace.candidate(active.bundle,offer.hash);
       let graphics,f,installed=false,stage='render.prepare';
       try{
-        graphics=await display.candidate(offer,signal,undefined,fault==='render'?'recover':'render');stage='render.preflight';
-        if(!graphics.finalOnly){const sample=vm.frame(lane);checkFrame(active,sample);await graphics.validate(sample);signal.throwIfAborted();}
+        graphics=await display.candidate(offer,signal,undefined,fault==='render'?'recover':'render',markCandidate);stage='render.preflight';
+        if(!graphics.finalOnly){const sample=readFrame();checkFrame(active,sample);await graphics.validate(sample);signal.throwIfAborted();}
         // Stop only for the final sample. No VM ticks, input or editor writes can invalidate
         // the exact bitmap while the WebGPU validation scopes are settling.
         hold();
         // A paused input frame may still be waiting for rAF. Bring retained objects and the
         // camera to that accepted frame before drawing a replacement part against them.
         if(graphics.local&&pendingFrame&&!fault)presentLive(pendingFrame);
-        f=vm.frame(lane);checkFrame(active,f);await graphics.validate(f);signal.throwIfAborted();
-        stage='render.present';graphics.commit();installed=true;
+        f=readFrame();checkFrame(active,f);await graphics.validate(f);signal.throwIfAborted();
+        stage='render.present';present(f,graphics.commit,markCandidate);installed=true;updateTraceVersion();
         if(fault==='render')fault=null;
         syncFrame(f);updatePerformance(false,true);resumed();report({kind:'paint',stage:'render.applied',detail:'已在当前局切换浏览器画法'},f);
         if(previousHash!==offer.hash)releaseFeed.add(releaseLabels.paintHash);
@@ -438,7 +476,7 @@ async function boot({attach,onFrame,dimension='2d',renderer=dimension==='3d'?'th
   }
   stream.addEventListener('input',e=>void inputHost.update(JSON.parse(e.data)));
   stream.onopen=()=>{void diagnostics.retry();$('network').textContent='热更新已连接';};stream.onerror=()=>{$('network').textContent='重连中 · 可继续玩';};
-  const visibility=()=>{clock();updatePerformance();};
+  const visibility=()=>{clock();updatePerformance();markRest();};
   document.addEventListener('visibilitychange',visibility);onClose(()=>document.removeEventListener('visibilitychange',visibility));
   window.gameLab={inspect:()=>({frame:vm.frame(lane),surface:display.surface,input:inputHost.inspect(),...(browserRender?{render:display.inspect()}:{}),edition,bundle:active.bundle,revision:vm.revision(),mounts:vm.starts(),
     sameCallbacks:vm.same(lane),sameBody:vm.rootIdentity(lane),fault,latestReports:structuredClone(latestReports),reports:structuredClone(reports)})};
@@ -456,7 +494,8 @@ export async function startPlayer(options={}){
     }
   }
   const diagnostics=createFaultReporter(bootstrap.session);
-  try{await boot(options,bootstrap,dispose=>disposers.push(dispose),close,diagnostics);}catch(e){
+  const trace=createHangTrace(bootstrap.session);trace.mark('boot');disposers.push(trace.close);
+  try{await boot(options,bootstrap,dispose=>disposers.push(dispose),close,diagnostics,trace);}catch(e){
     diagnostics.failed('boot',bootstrap.stage,e?.cause&&bootstrap.stage==='boot.present'?e.cause:e,{bundle:bootstrap.bundle,renderHash:bootstrap.renderHash});
     close();
     const r={...bootstrap,kind:'boot-error',appliedBundle:null,detail:errorMessage(e)};

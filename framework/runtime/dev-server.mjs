@@ -6,6 +6,7 @@ import {readPublication,readSource,LISTENER_BYTES,sourceHash as digest,sceneBund
 import {renderPartFingerprints} from './render-fingerprints.mjs';
 import {createProjectAssets,bindProjectAssets} from './project-assets.mjs';
 import {openFaultHistory,validSession} from './fault-history.mjs';
+import {createHangTraceHistory,maxTraceBytes} from './hang-trace-history.mjs';
 import {releaseNoteFile,readReleaseNote,createNoteConsumer} from './release-note.mjs';
 
 // Explicit URL allowlist. Values resolve against the game directory, never the request URL.
@@ -15,13 +16,15 @@ const browserGameAssets={
   '/listener-host.mjs':'runtime/listener-host.mjs','/style-host.mjs':'runtime/style-host.mjs','/engine.js':'runtime/engine/client.js',
   '/performance-panel.mjs':'runtime/performance-panel.mjs','/performance-sampler.mjs':'runtime/performance-sampler.mjs',
   '/engine.wasm':'runtime/dist/engine.wasm',
+  '/hang-trace.mjs':'runtime/hang-trace.mjs','/hang-trace-worker.mjs':'runtime/hang-trace-worker.mjs',
+  '/hang-trace-protocol.mjs':'runtime/hang-trace-protocol.mjs',
 };
 const contentTypes={html:'text/html; charset=utf-8',css:'text/css; charset=utf-8',
   mjs:'text/javascript; charset=utf-8',js:'text/javascript; charset=utf-8',wasm:'application/wasm'};
 
 // gameDir is a directory URL; staticFiles overrides/extends only trusted startup mappings.
 export async function startDevServer({gameDir:here,staticFiles={},parse,validateListeners,
-  checkDependencies,editor,migration=false,renderModule,port,urlLabel='GAME_URL'}){
+  checkDependencies,editor,migration=false,renderModule,port,urlLabel='GAME_URL',hangWatchdog=true}){
   // Startup chooses one project-root file, never a URL or path from a request.
   if(renderModule!==undefined&&(typeof renderModule!=='string'||!/^[-\w]+(?:\.[-\w]+)*\.mjs$/.test(renderModule)))
     throw Error('renderModule 必须是项目根目录下的 .mjs 文件名');
@@ -29,7 +32,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   const protocol=migration?3:2;
   const capabilities={sceneProtocol:protocol,businessMigration:migration?'available':'not-integrated',
     migrationProtocol:migration?1:0,migrationScope:migration?'forward-version/top-level-scalar':null,
-    nativeMigrationExport:'not-checked'};
+    nativeMigrationExport:'not-checked',hangWatchdog:!!hangWatchdog};
   const migrationFile=new URL('migration.mjs',here);
   const [game,paint,keys]=['game.mjs','renderer.mjs','listeners.json'].map(p=>new URL(p,here));
   const ast=source=>parse(source,{ecmaVersion:2022,sourceType:'module'});
@@ -125,7 +128,7 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
   const phases=new Set(['boot','boot-error','paint','direct','migrated','synced','retained','installed-error']);
   const subscribers=new Set(), reports=new Map(),subscriberSessions=new WeakMap();
   const onlineSessions=()=>new Set([...subscribers].map(res=>subscriberSessions.get(res)).filter(Boolean));
-  const faultHistory=await openFaultHistory(here);
+  const faultHistory=await openFaultHistory(here),hangTrace=createHangTraceHistory();
   let latest,boot,seq=0,debounce;
 
   function shapeOf(source){
@@ -312,7 +315,12 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
           const online=onlineSessions();
           json(res,{bundle:latest.bundle,boot:boot.bundle,error:latest.error,stage:latest.stage,capabilities,subscribers:subscribers.size,
             sessions:[...online],reports:[...reports.values()].flatMap(channels=>[...channels.values()]),faults:faultHistory.query(online),
-            input:inputOffer,render:renderOffer,style:styleOffer});return;
+            input:inputOffer,render:renderOffer,style:styleOffer,hangTrace:hangTrace.query(online)});return;
+        }
+        if(path==='/hang-trace'){
+          const session=new URL(req.url,origin).searchParams.get('session');
+          if(session!==null&&!validSession(session)){json(res,{error:'invalid trace session'},400);return;}
+          json(res,{traces:hangTrace.query(onlineSessions(),{session,full:true})});return;
         }
         if(path==='/faults'){
           const params=new URL(req.url,origin).searchParams,session=params.get('session'),limit=Number(params.get('limit')??30);
@@ -330,6 +338,10 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
         }
         if(files.has(path)){
           const [file,type]=files.get(path);const bytes=await readFile(file);
+          if(hangWatchdog&&(path==='/'||path==='/hang-trace-worker.mjs')){
+            res.setHeader('Cross-Origin-Embedder-Policy','require-corp');
+            if(path==='/')res.setHeader('Cross-Origin-Opener-Policy','same-origin');
+          }
           if(path==='/'&&type===contentTypes.html){
             // Pin the starter's first stylesheet request to the snapshot chosen for this document.
             const href=lastStyleHash?`/style.css?__style_snapshot=${lastStyleHash}`:'/style.css';
@@ -338,6 +350,14 @@ export async function startDevServer({gameDir:here,staticFiles={},parse,validate
           res.writeHead(200,{'Content-Type':type});res.end(bytes);return;
         }
         if(path==='/favicon.ico'){res.writeHead(204);res.end();return;}
+      }
+      if(path==='/hang-trace'&&req.method==='POST'){
+        if(!hangWatchdog){json(res,{error:'watchdog disabled'},404);return;}
+        if(req.headers.origin!==origin){json(res,{error:'local origin required'},403);return;}
+        let bytes=0;const chunks=[];
+        for await(const chunk of req){bytes+=chunk.length;if(bytes>maxTraceBytes){json(res,{error:'trace too large'},413);return;}chunks.push(chunk);}
+        if(!hangTrace.record(JSON.parse(Buffer.concat(chunks).toString('utf8')))){json(res,{error:'invalid trace'},400);return;}
+        json(res,{ok:true});return;
       }
       if(path==='/fault'&&req.method==='POST'&&req.headers.origin===origin){
         let bytes=0;const chunks=[];

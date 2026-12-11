@@ -10,7 +10,7 @@
     "build:engine": "node build.mjs",
     "verify:native": "node framework/engine/tests/verify-native.mjs && node framework/engine/tests/verify-private-fixes.mjs && node framework/engine/tests/verify-frame-capacity.mjs && node tools/verify-capture-capacity.mjs",
     "verify:adapters": "node framework/adapters/scene-edit/selfcheck.mjs && node framework/adapters/scene-edit/check-planner.mjs && node framework/adapters/resources/selfcheck.mjs",
-    "verify:upgrade": "node tools/verify-release-note.mjs && node tools/verify-template-upgrade.mjs",
+    "verify:upgrade": "node --test tools/verify-hang-trace-protocol.mjs && node tools/verify-release-note.mjs && node tools/verify-template-upgrade.mjs",
     "verify:three": "node --test tools/verify-gpu-timing.mjs && node tools/verify-three-upgrade.mjs",
     "verify:browser-render": "node tools/verify-browser-render.mjs"
   },

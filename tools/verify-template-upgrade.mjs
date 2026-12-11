@@ -14,6 +14,7 @@ import {verifySizeUpgrade} from './verify-size-upgrade.mjs';
 import {verifyFramePacing} from './verify-frame-pacing.mjs';
 import {verifyHudUpgrade} from './verify-hud-upgrade.mjs';
 import {verifyStyleUpgrade} from './verify-style-upgrade.mjs';
+import {verifyHangWatchdog,verifyWatchdogBootAndInput} from './verify-hang-watchdog.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url)),temp=await mkdtemp(path.join(tmpdir(),'qjs-framework-'));
 const safe=await realpath(temp),project=path.join(temp,'starter'),opts={env:{...process.env,ZIG:'intentionally-unavailable'},stdio:'inherit'};
@@ -78,6 +79,12 @@ try{
   assert.equal(JSON.parse(await read('package.json')).scripts.start,'node server.mjs');
   const url=await start();browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
   await verifyOfflineBootReport(browser,url);
+  const watchdogPage=await open(url);
+  try{await verifyHangWatchdog({page:watchdogPage,url,stage:'draw.submit'});}
+  finally{await watchdogPage.close();}
+  const watchdogInputSource=await read('input.mjs');
+  await verifyWatchdogBootAndInput({browser,url,source:watchdogInputSource,publish:source=>publish({'input.mjs':source})});
+  await eventually(async()=>(await fetch(new URL('status',url)).then(r=>r.json())).input.hash).toBe(sourceHash(watchdogInputSource));
   const diagnosticPage=await open(url,true);
   try{await verifyFaultReporting({page:diagnosticPage,url,source:await read('game.mjs'),change,inspect});}
   finally{await diagnosticPage.close();}
